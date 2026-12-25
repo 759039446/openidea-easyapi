@@ -72,7 +72,7 @@ pub fn upload_apifox_with(
             &format!("Bearer {{{{secret:{secret_name}}}}}"),
         ),
     );
-    let response = fetch_once(&request, behavior != "KEEP_EXISTING", None)?;
+    let response = fetch_once(&request, behavior != "KEEP_EXISTING", None, &task)?;
     task.report(1, Some(1), Some("Done"));
     let mut message = interpret_upload("Apifox", response.status, &response.text())?;
     if behavior == "KEEP_EXISTING" {
@@ -158,7 +158,12 @@ fn probe_yapi_project(base: &str, token: &str, task: &host::Task) -> Result<Yapi
     let encoded_token = encode(token);
     let url = format!("{base}/api/project/get?token={encoded_token}");
     task.report(0, None, Some("Checking YApi project..."));
-    let response = fetch_once(&with_timeout(HttpRequest::get(&url)), true, Some(token))?;
+    let response = fetch_once(
+        &with_timeout(HttpRequest::get(&url)),
+        true,
+        Some(token),
+        task,
+    )?;
     if matches!(response.status, 404 | 405) {
         return Ok(YapiProbe::FallbackImportData);
     }
@@ -243,6 +248,7 @@ fn load_yapi_cats(
         &with_timeout(HttpRequest::get(&menu_url)),
         true,
         Some(token),
+        task,
     )?;
     if try_parse_yapi_cat_list(&response, cats) {
         return Ok(());
@@ -254,6 +260,7 @@ fn load_yapi_cats(
         &with_timeout(HttpRequest::get(&list_url)),
         true,
         Some(token),
+        task,
     )?;
     let _ = try_parse_yapi_cat_list(&fallback, cats);
     Ok(())
@@ -311,6 +318,7 @@ fn ensure_yapi_cat(
         ),
         false,
         Some(token),
+        task,
     )?;
     let text = response.text();
     if !(200..300).contains(&response.status) {
@@ -412,21 +420,46 @@ fn upload_yapi_native(
                 }
                 (format!("{base}/api/interface/save"), true)
             };
-            let response = fetch_once(
+            let succeeded = created + saved + updated;
+            let response = match fetch_once(
                 &with_timeout(
                     HttpRequest::post(&endpoint_url, payload.to_string())
                         .header("Content-Type", "application/json"),
                 ),
                 retry,
                 Some(token),
-            )?;
+                task,
+            ) {
+                Ok(response) => response,
+                Err(err @ (Error::Denied(_) | Error::Cancelled)) => return Err(err),
+                Err(err) => {
+                    let detail = redact_token(&err.to_string(), token);
+                    return Err(format_yapi_endpoint_error(
+                        verb.as_str(),
+                        &yapi_path,
+                        succeeded,
+                        &detail,
+                    ));
+                }
+            };
             let text = response.text();
             if !(200..300).contains(&response.status) {
                 let detail: String = redact_token(&text, token).chars().take(240).collect();
-                return Err(format!("YApi returned {}: {detail}", response.status).into());
+                return Err(format_yapi_endpoint_error(
+                    verb.as_str(),
+                    &yapi_path,
+                    succeeded,
+                    &format!("YApi returned {}: {detail}", response.status),
+                ));
             }
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|_| Error::from("YApi returned non-JSON response"))?;
+            let value: Value = serde_json::from_str(&text).map_err(|_| {
+                format_yapi_endpoint_error(
+                    verb.as_str(),
+                    &yapi_path,
+                    succeeded,
+                    "YApi returned non-JSON response",
+                )
+            })?;
             let errcode = value.get("errcode").and_then(Value::as_i64).unwrap_or(-1);
             let errmsg = value.get("errmsg").and_then(Value::as_str).unwrap_or("");
             if merge == "normal"
@@ -435,7 +468,12 @@ fn upload_yapi_native(
                 skipped += 1;
             } else if errcode != 0 {
                 let errmsg = redact_token(errmsg, token);
-                return Err(format!("YApi returned errcode {errcode}: {errmsg}").into());
+                return Err(format_yapi_endpoint_error(
+                    verb.as_str(),
+                    &yapi_path,
+                    succeeded,
+                    &format!("YApi returned errcode {errcode}: {errmsg}"),
+                ));
             } else if merge == "normal" {
                 created += 1;
                 if let Some(id) = value
@@ -976,6 +1014,7 @@ fn upload_yapi_import_data(
         ),
         merge != "normal",
         Some(token),
+        task,
     )?;
     task.report(1, Some(1), Some("Done"));
     let response_text = response.text();
@@ -1023,32 +1062,66 @@ fn redact_error(err: Error, secret: Option<&str>) -> Error {
     }
 }
 
+fn format_yapi_endpoint_error(verb: &str, path: &str, succeeded: usize, detail: &str) -> Error {
+    if succeeded > 0 {
+        format!("Failed on {verb} {path} (after {succeeded} succeeded): {detail}").into()
+    } else {
+        format!("Failed on {verb} {path}: {detail}").into()
+    }
+}
+
+fn is_transient_transport_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "tls",
+        "eof",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "client error (connect)",
+        "connect error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn fetch_once(
     request: &HttpRequest,
     retry: bool,
     secret: Option<&str>,
+    task: &host::Task,
 ) -> Result<openidea_plugin::HttpResponse, Error> {
-    let mut response = match host::fetch(request) {
-        Ok(response) => response,
-        Err(Error::Denied(detail)) => {
-            let detail = secret.map_or(detail.clone(), |token| redact_token(&detail, token));
-            notify_network_denied(&detail);
-            return Err(Error::Denied(detail));
+    let max_attempts = if retry { 3 } else { 1 };
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            if task.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            task.report(0, None, Some("Retrying request..."));
         }
-        Err(err) => return Err(redact_error(err, secret)),
-    };
-    if retry && matches!(response.status, 429 | 502 | 503 | 504) {
-        response = match host::fetch(request) {
-            Ok(response) => response,
+        match host::fetch(request) {
+            Ok(response) => {
+                if attempt + 1 < max_attempts && matches!(response.status, 429 | 502 | 503 | 504) {
+                    continue;
+                }
+                return Ok(response);
+            }
             Err(Error::Denied(detail)) => {
                 let detail = secret.map_or(detail.clone(), |token| redact_token(&detail, token));
                 notify_network_denied(&detail);
                 return Err(Error::Denied(detail));
             }
+            Err(Error::Failed(msg))
+                if attempt + 1 < max_attempts && is_transient_transport_error(&msg) =>
+            {
+                continue;
+            }
             Err(err) => return Err(redact_error(err, secret)),
-        };
+        }
     }
-    Ok(response)
+    unreachable!("max_attempts is at least 1")
 }
 
 fn notify_network_denied(detail: &str) {
@@ -2010,6 +2083,203 @@ class WrapperResp<T> {
                 .unwrap()
                 .as_deref(),
             Some("http://localhost:3000/project/77/interface/api/cat_500")
+        );
+    }
+
+    #[test]
+    fn yapi_retries_transient_transport_errors_and_reports_failing_endpoint_context() {
+        let source = r#"
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/api/platform/openApp")
+class OpenAppController {
+    @GetMapping("/list")
+    void list() {}
+    @PostMapping("/viewSecret")
+    void viewSecret() {}
+}
+"#;
+        let api = analyze(
+            "/OpenAppController.java",
+            source,
+            None,
+            &Config::default(),
+            &mut empty_load,
+        )
+        .unwrap();
+
+        // 1. Transient errors on /api/interface/save succeed on the 3rd attempt.
+        let host = MockHost::install().with_capabilities(&["storage", "net:localhost"]);
+        let save_attempts = std::cell::Cell::new(0u32);
+        host.on_fetch(move |request| {
+            if request.url.contains("/api/project/get") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::json!({
+                        "errcode": 0,
+                        "data": {
+                            "_id": 15,
+                            "name": "OpenApp",
+                            "basepath": "",
+                            "cat": [{ "_id": 31, "name": "OpenAppController" }]
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                });
+            }
+            if request.url.contains("/api/interface/save") {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                if body["path"] == "/api/platform/openApp/viewSecret" {
+                    let n = save_attempts.get() + 1;
+                    save_attempts.set(n);
+                    if n == 1 {
+                        return Err(Error::Failed(
+                            "error sending request: tls handshake eof".into(),
+                        ));
+                    }
+                    if n == 2 {
+                        return Err(Error::Failed(
+                            "error sending request: operation timed out".into(),
+                        ));
+                    }
+                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: r#"{"errcode":0,"data":{"_id":4001}}"#.as_bytes().to_vec(),
+                });
+            }
+            panic!("unexpected request: {}", request.url);
+        });
+
+        let msg = upload_yapi_with_token(
+            &api,
+            "http://localhost:3000",
+            "good",
+            "yapi-token",
+            Some("secret-retry-tok"),
+        )
+        .unwrap();
+        assert!(msg.contains("2 saved"), "{msg}");
+        let save_reqs = host
+            .requests()
+            .into_iter()
+            .filter(|req| req.url.contains("/api/interface/save"))
+            .count();
+        assert_eq!(save_reqs, 4, "1 for /list + 3 attempts for /viewSecret");
+
+        // 2. All 3 attempts fail on the 2nd endpoint -> error includes endpoint + prior succeeded count, no token.
+        let host = MockHost::install().with_capabilities(&["storage", "net:localhost"]);
+        host.on_fetch(|request| {
+            if request.url.contains("/api/project/get") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::json!({
+                        "errcode": 0,
+                        "data": {
+                            "_id": 15,
+                            "name": "OpenApp",
+                            "basepath": "",
+                            "cat": [{ "_id": 31, "name": "OpenAppController" }]
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                });
+            }
+            if request.url.contains("/api/interface/save") {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                if body["path"] == "/api/platform/openApp/viewSecret" {
+                    return Err(Error::Failed(
+                        "tls handshake eof for token=secret-fail-tok".into(),
+                    ));
+                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: r#"{"errcode":0,"data":{"_id":4001}}"#.as_bytes().to_vec(),
+                });
+            }
+            panic!("unexpected request: {}", request.url);
+        });
+
+        let err = upload_yapi_with_token(
+            &api,
+            "http://localhost:3000",
+            "good",
+            "yapi-token",
+            Some("secret-fail-tok"),
+        )
+        .unwrap_err();
+        let err_text = err.to_string();
+        assert!(
+            err_text
+                .contains("Failed on POST /api/platform/openApp/viewSecret (after 1 succeeded):"),
+            "{err_text}"
+        );
+        assert!(!err_text.contains("secret-fail-tok"), "{err_text}");
+        assert!(err_text.contains("[REDACTED]"), "{err_text}");
+        let save_reqs = host
+            .requests()
+            .into_iter()
+            .filter(|req| req.url.contains("/api/interface/save"))
+            .count();
+        assert_eq!(
+            save_reqs, 4,
+            "1 for /list + 3 failed attempts for /viewSecret"
+        );
+
+        // 3. Non-idempotent merge="normal" (/api/interface/add, retry == false) must NOT retry on transport error.
+        let host = MockHost::install().with_capabilities(&["storage", "net:localhost"]);
+        host.on_fetch(|request| {
+            if request.url.contains("/api/project/get") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::json!({
+                        "errcode": 0,
+                        "data": {
+                            "_id": 15,
+                            "name": "OpenApp",
+                            "basepath": "",
+                            "cat": [{ "_id": 31, "name": "OpenAppController" }]
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                });
+            }
+            if request.url.contains("/api/interface/add") {
+                return Err(Error::Failed("operation timed out".into()));
+            }
+            panic!("unexpected request: {}", request.url);
+        });
+        let err = upload_yapi_with_token(
+            &api,
+            "http://localhost:3000",
+            "normal",
+            "yapi-token",
+            Some("tok-normal"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed on GET /api/platform/openApp/list:"),
+            "{err}"
+        );
+        let add_reqs = host
+            .requests()
+            .into_iter()
+            .filter(|req| req.url.contains("/api/interface/add"))
+            .count();
+        assert_eq!(
+            add_reqs, 1,
+            "merge=normal must not retry /api/interface/add"
         );
     }
 }
