@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -69,3 +70,34 @@ jobs:
           set -euo pipefail
           "$HOME/.local/bin/openidea-plugin" build
           "$HOME/.local/bin/openidea-plugin" check
+
+      - name: Pack installable plugin
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/ci.key"' EXIT
+          cli="$HOME/.local/bin/openidea-plugin"
+          plugin_id="$(sed -n 's/^id = "\([^"]*\)".*/\1/p' plugin.toml | head -1)"
+          plugin_version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' plugin.toml | head -1)"
+          if [ -z "$plugin_id" ] || [ -z "$plugin_version" ]; then
+            echo "failed to read id or version from plugin.toml"
+            exit 1
+          fi
+          PACKAGE="${plugin_id}-${plugin_version}.oiplugin"
+          mkdir -p dist
+          "$cli" keygen "$RUNNER_TEMP/ci.key" >/dev/null
+          "$cli" pack . --key "$RUNNER_TEMP/ci.key" --publisher "${plugin_id%%.*}" --out "dist/$PACKAGE"
+          "$cli" check "dist/$PACKAGE"
+          rm -f "$RUNNER_TEMP/ci.key"
+          sha256sum "dist/$PACKAGE" | tee "dist/SHA256SUMS"
+
+      - name: Upload plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: easy-api-plugin
+          path: |
+            dist/*.oiplugin
+            dist/plugin.wasm
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error

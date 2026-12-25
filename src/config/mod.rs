@@ -33,6 +33,8 @@ pub struct Config {
     pub context_path: String,
     /// Spring `${property}` / `${property:default}` substitutions for mapping paths.
     pub placeholders: BTreeMap<String, String>,
+    /// Fallback path constants when neither source nor imported built-ins define them.
+    pub constants: BTreeMap<String, String>,
     pub default_profile: Option<String>,
     pub profiles: Vec<Profile>,
     pub ignore_paths: Vec<String>,
@@ -124,6 +126,7 @@ impl Default for Config {
             yapi_server_set: false,
             context_path: String::new(),
             placeholders: BTreeMap::new(),
+            constants: BTreeMap::new(),
             default_profile: None,
             profiles: Vec::new(),
             ignore_paths: Vec::new(),
@@ -267,6 +270,14 @@ pub fn parse_yaml(text: &str) -> Result<Config, String> {
                 };
                 config.placeholders.insert(name.clone(), value.to_owned());
             }
+        }
+    }
+    if let Some(map) = root.get("constants").and_then(Yaml::as_map) {
+        for (name, value) in map {
+            let Some(value) = value.as_str() else {
+                return Err(format!("constants.{name} must be a string"));
+            };
+            config.constants.insert(name.clone(), value.to_owned());
         }
     }
     if let Some(group) = root.get("group").and_then(Yaml::as_str) {

@@ -327,10 +327,7 @@ fn curl_one(
         lines.push("  -H 'Authorization: Bearer {{token}}'".into());
     }
     if let Some(cookie) = cookie_header(operation, api) {
-        lines.push(format!(
-            "  -H 'Cookie: {}'",
-            cookie.replace('\'', "'\\''")
-        ));
+        lines.push(format!("  -H 'Cookie: {}'", cookie.replace('\'', "'\\''")));
     }
     if let Some(body) = &operation.body {
         let content = if operation.body_content.is_empty() {

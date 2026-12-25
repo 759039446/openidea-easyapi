@@ -11,6 +11,8 @@ server: http://localhost:8080
 contextPath: /shop
 placeholders:
   api.prefix: /api/v1
+constants:
+  ApiPaths.PREFIX: /v1
 
 defaults:
   profile: student

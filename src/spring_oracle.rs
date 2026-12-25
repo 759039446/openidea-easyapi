@@ -349,10 +349,9 @@ fn handler_mappings_match_spring_framework_6_2_8() {
                 }
             }
             if controller == "PathVarMismatch"
-                && !api
-                    .warnings
-                    .iter()
-                    .any(|warning| warning.contains("@PathVariable") && warning.contains("does not match"))
+                && !api.warnings.iter().any(|warning| {
+                    warning.contains("@PathVariable") && warning.contains("does not match")
+                })
             {
                 failures.push(format!(
                     "{controller}.{handler} expected a PathVariable name mismatch warning"
@@ -412,11 +411,7 @@ fn spring_path_pattern_docs_cases_are_covered_by_oracle() {
             && string_list(&row["paths"]) == ["/shops/{shopId}/items/{itemId}"]
     }));
     assert!(
-        data["pathCombines"]
-            .as_array()
-            .unwrap()
-            .len()
-            >= 90,
+        data["pathCombines"].as_array().unwrap().len() >= 90,
         "expanded path combine corpus"
     );
 }
@@ -524,7 +519,11 @@ fn condition_name(expression: &str) -> &str {
     let expression = expression.trim();
     if let Some(rest) = expression.strip_prefix('!') {
         if rest.contains('=') {
-            return rest.split_once('=').map(|(name, _)| name).unwrap_or(rest).trim();
+            return rest
+                .split_once('=')
+                .map(|(name, _)| name)
+                .unwrap_or(rest)
+                .trim();
         }
         return rest.trim();
     }

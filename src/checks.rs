@@ -713,7 +713,8 @@ class UsersController {
     );
     assert!(!yaml.contains("schemas: \"{}\""), "{yaml}");
     assert!(
-        yaml.contains("- in: path\n      name: id") || yaml.contains("- in: path\n        name: id"),
+        yaml.contains("- in: path\n      name: id")
+            || yaml.contains("- in: path\n        name: id"),
         "{yaml}"
     );
     let parameters = yaml
@@ -750,8 +751,7 @@ class FileController {
 }
 "#;
     let api = parse(source);
-    let collection: serde_json::Value =
-        serde_json::from_str(&postman_collection(&api)).unwrap();
+    let collection: serde_json::Value = serde_json::from_str(&postman_collection(&api)).unwrap();
     let body = &collection["item"][0]["item"][0]["request"]["body"];
     assert_eq!(body["mode"], "formdata", "{body}");
     assert!(body.get("formdata").is_some(), "{body}");
@@ -772,9 +772,8 @@ class CartResource {
     let api = parse(source);
     let op = &api.operations[0];
     assert!(
-        op.parameters
-            .iter()
-            .any(|parameter| parameter.name == "sid" && parameter.location == crate::model::ParamIn::Cookie),
+        op.parameters.iter().any(|parameter| parameter.name == "sid"
+            && parameter.location == crate::model::ParamIn::Cookie),
         "{:?}",
         op.parameters
     );
@@ -793,9 +792,15 @@ class CartResource {
 fn base_urls_reject_query_strings_and_flow_maps_error() {
     let query = config::check_http_base("yapi.server", "https://yapi.example.com/path?token=x")
         .unwrap_err();
-    assert!(query.contains("query") || query.contains("fragment"), "{query}");
+    assert!(
+        query.contains("query") || query.contains("fragment"),
+        "{query}"
+    );
     let flow = config::parse_yaml("info: {title: Shop, version: \"1\"}\n").unwrap_err();
-    assert!(flow.contains("flow-style") || flow.contains("not supported"), "{flow}");
+    assert!(
+        flow.contains("flow-style") || flow.contains("not supported"),
+        "{flow}"
+    );
 }
 
 #[test]
@@ -809,11 +814,7 @@ fn returned_upload_urls_require_an_allowed_host() {
         .is_none()
     );
     assert_eq!(
-        present::find_returned_url(
-            r#"{"url":"https://app.apifox.com/project/1"}"#,
-            "",
-            &[]
-        ),
+        present::find_returned_url(r#"{"url":"https://app.apifox.com/project/1"}"#, "", &[]),
         Some("https://app.apifox.com/project/1".into())
     );
     assert_eq!(
@@ -974,14 +975,7 @@ class A {
     void x() {}
 }
 "#;
-    let api = analyze(
-        "/A.java",
-        source,
-        Some((4, 4)),
-        &config,
-        &mut empty_load,
-    )
-    .unwrap();
+    let api = analyze("/A.java", source, Some((4, 4)), &config, &mut empty_load).unwrap();
     assert!(api.server.ends_with("/shop"), "{}", api.server);
     let doc = openapi_json(&api);
     assert!(doc.contains("http://localhost:8080/shop"), "{doc}");
@@ -1075,8 +1069,7 @@ class MeResource {
     let http = http_request(&api.operations[0], &api, &[]);
     assert!(curl.contains("Cookie: sid="), "{curl}");
     assert!(http.contains("Cookie: sid="), "{http}");
-    let collection: serde_json::Value =
-        serde_json::from_str(&postman_collection(&api)).unwrap();
+    let collection: serde_json::Value = serde_json::from_str(&postman_collection(&api)).unwrap();
     let headers = collection["item"][0]["item"][0]["request"]["header"]
         .as_array()
         .unwrap();
@@ -1085,5 +1078,726 @@ class MeResource {
             header["key"] == "Cookie" && header["value"].as_str().unwrap_or("").contains("sid=")
         }),
         "{headers:?}"
+    );
+}
+
+#[test]
+fn hutool_charpool_and_cross_file_constant_scope_work_without_guessing() {
+    let service_const = r#"
+package com.example.common;
+import cn.hutool.core.text.CharPool;
+public class ServiceModuleConstant {
+    public static final String AFTERSALES = "aftersales";
+    public static final String AFTERSALES_PATH_PREFIX = CharPool.SLASH + AFTERSALES;
+}
+"#;
+    // Controller does NOT import CharPool, only references ServiceModuleConstant.
+    let controller = r#"
+package com.example.aftersales;
+import com.example.common.ServiceModuleConstant;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(ServiceModuleConstant.AFTERSALES_PATH_PREFIX + "/param/config")
+public class ParamConfigController {
+    @GetMapping("/list")
+    public String list() { return "ok"; }
+}
+"#;
+    let api = analyze(
+        "/repo/aftersales-service/src/main/java/com/example/aftersales/ParamConfigController.java",
+        controller,
+        None,
+        &Config::default(),
+        &mut |name| {
+            if name == "ServiceModuleConstant" {
+                vec![(
+                    "/repo/common/src/main/java/com/example/common/ServiceModuleConstant.java"
+                        .into(),
+                    service_const.into(),
+                )]
+            } else {
+                Vec::new()
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        api.operations[0].urls,
+        vec!["GET /aftersales/param/config/list".to_owned()]
+    );
+
+    // Same file Controller referencing CharPool.SLASH directly WITH import works.
+    let single_file_with_import = r#"
+package com.example;
+import cn.hutool.core.text.CharPool;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(CharPool.SLASH + "items")
+class ItemController {
+    @GetMapping(CharPool.SLASH + "all")
+    void all() {}
+}
+"#;
+    let api = parse(single_file_with_import);
+    assert_eq!(api.operations[0].urls, vec!["GET /items/all".to_owned()]);
+
+    // Controller WITHOUT importing CharPool still fails (zero guessing),
+    // even when a preloaded constant file did import CharPool!
+    let controller_missing_import = r#"
+package com.example;
+import com.example.common.ServiceModuleConstant;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(ServiceModuleConstant.AFTERSALES_PATH_PREFIX)
+class MissingImportController {
+    @GetMapping(CharPool.SLASH + "leak")
+    void leak() {}
+}
+"#;
+    let err = analyze(
+        "/repo/src/MissingImportController.java",
+        controller_missing_import,
+        Some((7, 8)),
+        &Config::default(),
+        &mut |name| {
+            if name == "ServiceModuleConstant" {
+                vec![(
+                    "/repo/common/ServiceModuleConstant.java".into(),
+                    service_const.into(),
+                )]
+            } else {
+                Vec::new()
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "constant `CharPool.SLASH` is not defined in this file");
+}
+
+#[test]
+fn import_forms_and_third_party_constants_respect_source_precedence() {
+    // Wildcard import, static single import, static wildcard import, and FQN.
+    let wildcard = r#"
+import cn.hutool.core.text.*;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class WildcardController {
+    @GetMapping(CharPool.SLASH + "v1" + StrPool.SLASH + "users" + StrPool.DASHED + "list")
+    void list() {}
+}
+"#;
+    assert_eq!(
+        parse(wildcard).operations[0].urls,
+        vec!["GET /v1/users-list".to_owned()]
+    );
+
+    let static_single = r#"
+import static cn.hutool.core.text.CharPool.SLASH;
+import static org.apache.commons.lang3.StringUtils.EMPTY;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class StaticSingleController {
+    @GetMapping(SLASH + "orders" + EMPTY)
+    void list() {}
+}
+"#;
+    assert_eq!(
+        parse(static_single).operations[0].urls,
+        vec!["GET /orders".to_owned()]
+    );
+
+    let static_wildcard = r#"
+import static cn.hutool.core.util.StrUtil.*;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class StaticWildcardController {
+    @GetMapping(SLASH + "goods" + UNDERLINE + "list")
+    void list() {}
+}
+"#;
+    assert_eq!(
+        parse(static_wildcard).operations[0].urls,
+        vec!["GET /goods_list".to_owned()]
+    );
+
+    let fqn = r#"
+import org.springframework.web.bind.annotation.*;
+@RestController
+class FqnController {
+    @GetMapping(cn.hutool.core.text.CharPool.SLASH + "fqn" + cn.hutool.core.text.StrPool.DOT + "json")
+    void list() {}
+}
+"#;
+    assert_eq!(
+        parse(fqn).operations[0].urls,
+        vec!["GET /fqn.json".to_owned()]
+    );
+
+    // Project source constant overrides built-in CharPool if defined in project.
+    let project_charpool = r#"
+package com.custom;
+public class CharPool {
+    public static final String SLASH = "/custom/";
+}
+"#;
+    let override_controller = r#"
+import cn.hutool.core.text.CharPool;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class OverrideController {
+    @GetMapping(CharPool.SLASH + "demo")
+    void demo() {}
+}
+"#;
+    let api = analyze(
+        "/OverrideController.java",
+        override_controller,
+        None,
+        &Config::default(),
+        &mut |name| {
+            if name == "CharPool" {
+                vec![("/CharPool.java".into(), project_charpool.into())]
+            } else {
+                Vec::new()
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(api.operations[0].urls, vec!["GET /custom/demo".to_owned()]);
+}
+
+#[test]
+fn char_constants_char_literals_and_two_hop_preloading_work() {
+    let base_const = r#"
+package com.example.common;
+public interface BaseSep {
+    char SLASH = '/';
+    char UNICODE_SLASH = '\u002f';
+    Character DASH = '-';
+}
+"#;
+    let mid_const = r#"
+package com.example.common;
+public class ServicePaths {
+    public static final char SEG = BaseSep.SLASH;
+    public static final String PREFIX = SEG + "api" + BaseSep.UNICODE_SLASH + "v1" + BaseSep.DASH + "srm";
+}
+"#;
+    let controller = r#"
+package com.example.web;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(ServicePaths.PREFIX)
+class MultiHopController {
+    private static final char QUOTE_SEP = '/';
+    @GetMapping(QUOTE_SEP + "items" + '/' + "detail")
+    void detail() {}
+}
+"#;
+    let api = analyze(
+        "/MultiHopController.java",
+        controller,
+        None,
+        &Config::default(),
+        &mut |name| match name {
+            "ServicePaths" => vec![("/ServicePaths.java".into(), mid_const.into())],
+            "BaseSep" => vec![("/BaseSep.java".into(), base_const.into())],
+            _ => Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        api.operations[0].urls,
+        vec!["GET /api/v1-srm/items/detail".to_owned()]
+    );
+}
+
+#[test]
+fn yaml_constants_config_provides_fallback_for_unknown_constants() {
+    let cfg = config::parse_yaml(
+        r#"
+constants:
+  CustomPool.PREFIX: /custom
+  com.thirdparty.VendorConst.VER: /v2
+  BARE_SEG: /items
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.constants["CustomPool.PREFIX"], "/custom");
+    let source = r#"
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(CustomPool.PREFIX + com.thirdparty.VendorConst.VER)
+class ConfiguredController {
+    @GetMapping(BARE_SEG)
+    void list() {}
+}
+"#;
+    let api = analyze(
+        "/ConfiguredController.java",
+        source,
+        None,
+        &cfg,
+        &mut empty_load,
+    )
+    .unwrap();
+    assert_eq!(
+        api.operations[0].urls,
+        vec!["GET /custom/v2/items".to_owned()]
+    );
+
+    let bad = config::parse_yaml("constants:\n  A:\n    nested: true\n").unwrap_err();
+    assert!(bad.contains("constants.A must be a string"), "{bad}");
+}
+
+#[test]
+fn world_negative_cache_avoids_repeated_missing_annotation_lookups() {
+    let source = r#"
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/orders")
+class OrdersController {
+    @ApiOperation("a")
+    @Transactional
+    @GetMapping("/a")
+    void a() {}
+
+    @ApiOperation("b")
+    @Transactional
+    @GetMapping("/b")
+    void b() {}
+
+    @ApiOperation("c")
+    @Transactional
+    @GetMapping("/c")
+    void c() {}
+}
+"#;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let api = analyze(
+        "/OrdersController.java",
+        source,
+        None,
+        &Config::default(),
+        &mut |name| {
+            *counts.entry(name.to_owned()).or_default() += 1;
+            Vec::new()
+        },
+    )
+    .unwrap();
+    assert_eq!(api.operations.len(), 3);
+    assert_eq!(counts.get("ApiOperation").copied().unwrap_or(0), 1);
+    assert_eq!(counts.get("Transactional").copied().unwrap_or(0), 1);
+}
+
+#[test]
+fn endpoint_scanner_covers_features_and_caches_constants_without_loading_dtos() {
+    let service_const = r#"
+package com.example.common;
+import cn.hutool.core.text.CharPool;
+public class ServiceModuleConstant {
+    public static final String AFTERSALES = "aftersales";
+    public static final String AFTERSALES_PATH_PREFIX = CharPool.SLASH + AFTERSALES;
+}
+"#;
+    let base_controller = r#"
+package com.example.web;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/base")
+public abstract class BaseCrudController {
+    @GetMapping("/health")
+    public HealthDTO health() { return null; }
+}
+"#;
+    let custom_ann = r#"
+package com.example.web;
+import org.springframework.core.annotation.AliasFor;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping(method = RequestMethod.POST)
+public @interface PostJson {
+    @AliasFor(annotation = RequestMapping.class, attribute = "path")
+    String[] uri() default {};
+}
+"#;
+    let controller_a = r#"
+package com.example.aftersales;
+import com.example.common.ServiceModuleConstant;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(ServiceModuleConstant.AFTERSALES_PATH_PREFIX + "/param")
+public class ParamController {
+    @ApiOperation("查询")
+    @Transactional
+    @GetMapping("/config")
+    public ParamVO config(@RequestBody ParamQueryDTO query) { return null; }
+
+    @PostJson(uri = "/save")
+    public SaveResultVO save(@RequestBody SaveCmdDTO cmd) { return null; }
+}
+"#;
+    let controller_b = r#"
+package com.example.aftersales;
+import com.example.common.ServiceModuleConstant;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(ServiceModuleConstant.AFTERSALES_PATH_PREFIX + "/ticket")
+public class TicketController extends BaseCrudController {
+    @Override
+    @GetMapping("/list")
+    public TicketPageVO list(TicketQueryDTO query) { return null; }
+}
+"#;
+    let feign_client = r#"
+package com.example.aftersales;
+import com.example.common.ServiceModuleConstant;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.*;
+@FeignClient(name = "aftersales-service", path = ServiceModuleConstant.AFTERSALES_PATH_PREFIX)
+public interface AftersalesClient {
+    @PostMapping("/feign/${api.ver:v1}/notify")
+    NotifyRespDTO notify(@RequestBody NotifyReqDTO req);
+}
+"#;
+
+    let mut load_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut load = |name: &str| -> Vec<(String, String)> {
+        *load_counts.entry(name.to_owned()).or_default() += 1;
+        match name {
+            "ServiceModuleConstant" => vec![(
+                "/repo/common/ServiceModuleConstant.java".into(),
+                service_const.into(),
+            )],
+            "BaseCrudController" => vec![(
+                "/repo/web/BaseCrudController.java".into(),
+                base_controller.into(),
+            )],
+            "PostJson" => vec![("/repo/web/PostJson.java".into(), custom_ann.into())],
+            _ => Vec::new(),
+        }
+    };
+
+    let config = Config::default();
+    let mut scanner = crate::java::EndpointScanner::new(&config);
+    let mut all = Vec::new();
+    all.extend(scanner.scan_file("/repo/ParamController.java", controller_a, &mut load));
+    all.extend(scanner.scan_file("/repo/TicketController.java", controller_b, &mut load));
+    all.extend(scanner.scan_file("/repo/AftersalesClient.java", feign_client, &mut load));
+
+    // Verify endpoints extracted accurately.
+    assert!(
+        all.iter().any(|ep| {
+            ep.id == "ParamController.config"
+                && ep.paths == vec!["/aftersales/param/config"]
+                && ep.http_methods == vec![crate::model::HttpMethod::Get]
+                && !ep.outbound
+        }),
+        "{all:#?}"
+    );
+    assert!(
+        all.iter().any(|ep| {
+            ep.id == "ParamController.save"
+                && ep.paths == vec!["/aftersales/param/save"]
+                && ep.http_methods == vec![crate::model::HttpMethod::Post]
+        }),
+        "{all:#?}"
+    );
+    assert!(
+        all.iter().any(|ep| {
+            ep.id == "TicketController.list"
+                && ep.paths == vec!["/aftersales/ticket/list"]
+                && ep.http_methods == vec![crate::model::HttpMethod::Get]
+        }),
+        "{all:#?}"
+    );
+    assert!(
+        all.iter().any(|ep| {
+            ep.id == "TicketController.health"
+                && ep.paths == vec!["/aftersales/ticket/health"]
+                && ep.file == "/repo/web/BaseCrudController.java"
+        }),
+        "{all:#?}"
+    );
+    assert!(
+        all.iter().any(|ep| {
+            ep.id == "AftersalesClient.notify"
+                && ep.paths == vec!["/aftersales/feign/v1/notify"]
+                && ep.http_methods == vec![crate::model::HttpMethod::Post]
+                && ep.outbound
+        }),
+        "{all:#?}"
+    );
+
+    // Verify caching: ServiceModuleConstant loaded ONCE across 3 files.
+    assert_eq!(
+        load_counts
+            .get("ServiceModuleConstant")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "{load_counts:?}"
+    );
+    assert_eq!(
+        load_counts.get("PostJson").copied().unwrap_or(0),
+        1,
+        "{load_counts:?}"
+    );
+    assert_eq!(
+        load_counts.get("BaseCrudController").copied().unwrap_or(0),
+        1,
+        "{load_counts:?}"
+    );
+
+    // Verify zero DTO loads and zero well-known non-mapping annotation loads.
+    for forbidden in [
+        "ParamVO",
+        "ParamQueryDTO",
+        "SaveResultVO",
+        "SaveCmdDTO",
+        "TicketPageVO",
+        "TicketQueryDTO",
+        "HealthDTO",
+        "NotifyRespDTO",
+        "NotifyReqDTO",
+        "ApiOperation",
+        "Transactional",
+        "Override",
+    ] {
+        assert_eq!(
+            load_counts.get(forbidden).copied().unwrap_or(0),
+            0,
+            "unexpected load for `{forbidden}`: {load_counts:?}"
+        );
+    }
+}
+
+#[test]
+fn commands_endpoints_uses_lightweight_scanner_with_constants_and_inheritance() {
+    let host = openidea_plugin::mock::MockHost::install();
+    host.add_file(
+        "/project/.easy-api.yaml",
+        "constants:\n  VendorConst.ROOT: /vendor\n",
+    );
+    host.add_file(
+        "/project/common/src/main/java/com/example/ServiceModuleConstant.java",
+        r#"
+package com.example;
+import cn.hutool.core.text.CharPool;
+public class ServiceModuleConstant {
+    public static final String AFTERSALES = "aftersales";
+    public static final String AFTERSALES_PATH_PREFIX = CharPool.SLASH + AFTERSALES;
+}
+"#,
+    );
+    host.add_file(
+        "/project/app/src/main/java/com/example/BaseApi.java",
+        r#"
+package com.example;
+import org.springframework.web.bind.annotation.*;
+public interface BaseApi {
+    @GetMapping("/ping")
+    String ping();
+}
+"#,
+    );
+    host.add_file(
+        "/project/app/src/main/java/com/example/ParamConfigController.java",
+        r#"
+package com.example;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(ServiceModuleConstant.AFTERSALES_PATH_PREFIX + "/param/config")
+public class ParamConfigController implements BaseApi {
+    @Override
+    public String ping() { return "pong"; }
+
+    @PostMapping(VendorConst.ROOT + "/save")
+    public void save() {}
+}
+"#,
+    );
+    let listed = crate::commands::endpoints(&host.invocation()).unwrap();
+    assert!(
+        listed.iter().any(|ep| {
+            ep.path == "/aftersales/param/config/ping"
+                && ep.method.as_deref() == Some("GET")
+                && ep.handler.as_deref() == Some("ParamConfigController.ping")
+                && ep.framework == "Spring MVC"
+        }),
+        "{listed:#?}"
+    );
+    assert!(
+        listed.iter().any(|ep| {
+            ep.path == "/aftersales/param/config/vendor/save"
+                && ep.method.as_deref() == Some("POST")
+                && ep.handler.as_deref() == Some("ParamConfigController.save")
+        }),
+        "{listed:#?}"
+    );
+}
+
+#[test]
+fn self_referencing_constant_in_same_file_does_not_become_ambiguous() {
+    let source = r#"
+package com.example;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(OrdersController.PREFIX)
+public class OrdersController {
+    public static final String BASE = "/orders";
+    public static final String PREFIX = OrdersController.BASE + "/v1";
+
+    @GetMapping(OrdersController.BASE + "/list")
+    public void list() {}
+}
+"#;
+    let path = "/repo/src/main/java/com/example/OrdersController.java";
+    let api = analyze(path, source, None, &Config::default(), &mut |name| {
+        if name == "OrdersController" {
+            vec![(path.to_owned(), source.to_owned())]
+        } else {
+            Vec::new()
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        api.operations[0].urls,
+        vec!["GET /orders/v1/orders/list".to_owned()]
+    );
+}
+
+#[test]
+fn feign_client_unresolved_path_errors_and_empty_path_is_not_class_mapping() {
+    let broken_feign = r#"
+package com.example;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.*;
+@FeignClient(name = "demo", path = UnknownConst.X)
+public interface BrokenClient {
+    @GetMapping("/ping")
+    String ping();
+}
+"#;
+    let err = analyze(
+        "/BrokenClient.java",
+        broken_feign,
+        None,
+        &Config::default(),
+        &mut empty_load,
+    )
+    .unwrap_err();
+    assert_eq!(err, "constant `UnknownConst.X` is not defined in this file");
+
+    let config = Config::default();
+    let mut scanner = crate::java::EndpointScanner::new(&config);
+    let scanned = scanner.scan_file("/BrokenClient.java", broken_feign, &mut empty_load);
+    assert!(scanned.is_empty(), "{scanned:?}");
+
+    let empty_path_feign = r#"
+package com.example;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/base")
+interface ParentClient {}
+@FeignClient(name = "demo", path = "")
+interface ChildClient extends ParentClient {
+    @GetMapping("/ping")
+    String ping();
+}
+"#;
+    let api = analyze(
+        "/ChildClient.java",
+        empty_path_feign,
+        None,
+        &Config::default(),
+        &mut empty_load,
+    )
+    .unwrap();
+    assert_eq!(api.operations[0].urls, vec!["GET /base/ping".to_owned()]);
+    let scanned = scanner.scan_file("/ChildClient.java", empty_path_feign, &mut empty_load);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].paths, vec!["/base/ping"]);
+}
+
+#[test]
+fn config_constants_bare_name_does_not_match_qualified_and_supports_same_package_fqn() {
+    let cfg = config::parse_yaml(
+        r#"
+constants:
+  FIELD: /bare-only
+  com.example.pkg.PkgConst.ROOT: /pkg-root
+"#,
+    )
+    .unwrap();
+    // Qualified `WrongClass.FIELD` must NOT match bare `FIELD`.
+    let wrong = r#"
+package com.example.pkg;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class WrongController {
+    @GetMapping(WrongClass.FIELD)
+    void list() {}
+}
+"#;
+    let err = analyze("/WrongController.java", wrong, None, &cfg, &mut empty_load).unwrap_err();
+    assert_eq!(
+        err,
+        "constant `WrongClass.FIELD` is not defined in this file"
+    );
+
+    // Same-package `PkgConst.ROOT` matches `com.example.pkg.PkgConst.ROOT`,
+    // and unqualified `FIELD` still matches bare `FIELD`.
+    let ok = r#"
+package com.example.pkg;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(PkgConst.ROOT)
+class OkController {
+    @GetMapping(FIELD)
+    void list() {}
+}
+"#;
+    let api = analyze("/OkController.java", ok, None, &cfg, &mut empty_load).unwrap();
+    assert_eq!(
+        api.operations[0].urls,
+        vec!["GET /pkg-root/bare-only".to_owned()]
+    );
+}
+
+#[test]
+fn endpoint_scanner_ignores_only_standalone_api_ignore_tag_and_skips_spring_enums() {
+    let source = r#"
+package com.example;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.http.MediaType;
+@RestController
+class DocController {
+    /**
+     * Mentions @api.ignore in prose, should NOT be ignored.
+     */
+    @RequestMapping(path = "/keep", method = RequestMethod.GET, produces = MediaType.APPLICATION_JSON_VALUE)
+    void keep() {}
+
+    /**
+     * Hidden endpoint.
+     * @api.ignore
+     */
+    @GetMapping("/hide")
+    void hide() {}
+}
+"#;
+    let mut loads = Vec::new();
+    let config = Config::default();
+    let mut scanner = crate::java::EndpointScanner::new(&config);
+    let endpoints = scanner.scan_file("/DocController.java", source, &mut |name| {
+        loads.push(name.to_owned());
+        Vec::new()
+    });
+    assert_eq!(endpoints.len(), 1, "{endpoints:?}");
+    assert_eq!(endpoints[0].id, "DocController.keep");
+    assert!(
+        !loads
+            .iter()
+            .any(|name| name == "RequestMethod" || name == "MediaType"),
+        "{loads:?}"
     );
 }

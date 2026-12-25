@@ -6,7 +6,7 @@
 
 use crate::model::HttpMethod;
 use crate::spring::{self, MethodSpec};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
 pub(crate) const TYPE_KINDS: &[&str] = &[
@@ -17,15 +17,24 @@ pub(crate) const TYPE_KINDS: &[&str] = &[
     "annotation_type_declaration",
 ];
 
-pub(crate) fn parse_tree(source: &str) -> Result<tree_sitter::Tree, String> {
+pub(crate) fn new_parser() -> Result<Parser, String> {
     let mut parser = Parser::new();
     let language: tree_sitter::Language = tree_sitter_java::LANGUAGE.into();
     parser
         .set_language(&language)
         .map_err(|err| format!("tree-sitter Java failed to load: {err}"))?;
+    Ok(parser)
+}
+
+pub(crate) fn parse_with(parser: &mut Parser, source: &str) -> Result<tree_sitter::Tree, String> {
     parser
         .parse(source, None)
         .ok_or_else(|| "tree-sitter produced no Java tree".to_owned())
+}
+
+pub(crate) fn parse_tree(source: &str) -> Result<tree_sitter::Tree, String> {
+    let mut parser = new_parser()?;
+    parse_with(&mut parser, source)
 }
 
 #[derive(Clone)]
@@ -121,7 +130,7 @@ pub(crate) fn read_mapping(
             }
             continue;
         }
-        if stack.iter().any(|seen| seen == &simple) {
+        if stack.iter().any(|seen| seen == &simple) || !scope.has_local_annotation(&simple) {
             continue;
         }
         let Some(decl) = annotation_declaration(root, &simple, source) else {
@@ -239,10 +248,7 @@ pub(crate) fn annotation_arguments(
                 .ok_or_else(|| missing(pair, "annotation key"))?,
             source,
         );
-        let spring_key = aliases
-            .get(key)
-            .map(String::as_str)
-            .unwrap_or(key);
+        let spring_key = aliases.get(key).map(String::as_str).unwrap_or(key);
         let value = visible(
             pair.child_by_field_name("value")
                 .ok_or_else(|| missing(pair, "annotation value"))?,
@@ -258,8 +264,7 @@ pub(crate) fn annotation_arguments(
         (Some(left), Some(right)) if left == right => paths.extend(left),
         (Some(_), Some(_)) => {
             return Err(
-                "RequestMapping `value` and `path` differ; Spring treats them as @AliasFor"
-                    .into(),
+                "RequestMapping `value` and `path` differ; Spring treats them as @AliasFor".into(),
             );
         }
         (Some(left), None) | (None, Some(left)) => paths.extend(left),
@@ -567,30 +572,171 @@ enum Expr {
     Invalid(String),
 }
 
+#[derive(Clone, Default)]
 pub(crate) struct Scope {
     by_key: BTreeMap<(String, String), Vec<Constant>>,
+    /// Per-file package and import tables. Index 0 is the primary file.
+    files: Vec<FileContext>,
+    /// Simple names of `@interface` declarations in the primary file.
+    local_annotations: BTreeSet<String>,
+    /// Fallback path constants from `.easy-api.yaml`.
+    config_constants: BTreeMap<String, String>,
 }
 
+impl Scope {
+    pub(crate) fn set_config_constants(&mut self, constants: &BTreeMap<String, String>) {
+        self.config_constants = constants.clone();
+    }
+
+    pub(crate) fn has_local_annotation(&self, name: &str) -> bool {
+        self.local_annotations.contains(name)
+    }
+}
+
+#[derive(Clone, Default)]
+struct FileContext {
+    package: String,
+    imports: Imports,
+}
+
+#[derive(Clone, Default)]
+struct Imports {
+    /// Simple class name -> fully qualified class name(s) from `import pkg.Class;`.
+    single_types: BTreeMap<String, Vec<String>>,
+    /// Package prefixes from `import pkg.*;`.
+    wildcard_packages: Vec<String>,
+    /// Member name -> fully qualified owner class name(s) from `import static pkg.Class.FIELD;`.
+    static_members: BTreeMap<String, Vec<String>>,
+    /// Fully qualified owner class names from `import static pkg.Class.*;`.
+    static_wildcards: Vec<String>,
+}
+
+#[derive(Clone)]
 struct Constant {
     owner: String,
     field: String,
     expr: Expr,
     /// Enclosing type names, innermost first.
     enclosing: Vec<String>,
+    /// Index into `Scope::files` for the file that declared this constant.
+    file_id: usize,
 }
 
 pub(crate) fn merge_scope(into: &mut Scope, extra: Scope) {
+    let offset = into.files.len();
+    into.files.extend(extra.files);
     for (key, values) in extra.by_key {
-        into.by_key.entry(key).or_default().extend(values);
+        let entry = into.by_key.entry(key).or_default();
+        for mut constant in values {
+            constant.file_id += offset;
+            entry.push(constant);
+        }
     }
 }
 
 pub(crate) fn constants(root: Node, source: &str) -> Scope {
+    let file_ctx = FileContext {
+        package: collect_package(root, source),
+        imports: collect_imports(root, source),
+    };
     let mut scope = Scope {
         by_key: BTreeMap::new(),
+        files: vec![file_ctx],
+        local_annotations: BTreeSet::new(),
+        config_constants: BTreeMap::new(),
     };
     collect_constants(root, source, &mut Vec::new(), &mut scope);
     scope
+}
+
+fn collect_package(root: Node, source: &str) -> String {
+    for (_, child) in children(root) {
+        if child.kind() == "package_declaration" {
+            return children(child)
+                .into_iter()
+                .map(|(_, node)| node)
+                .filter(|node| node.kind() == "identifier" || node.kind() == "scoped_identifier")
+                .map(|node| dotted_scoped(node, source))
+                .next_back()
+                .unwrap_or_default();
+        }
+    }
+    String::new()
+}
+
+fn collect_imports(root: Node, source: &str) -> Imports {
+    let mut imports = Imports::default();
+    for (_, child) in children(root) {
+        if child.kind() != "import_declaration" {
+            continue;
+        }
+        let mut is_static = false;
+        let mut is_wildcard = false;
+        let mut target = None;
+        for (_, part) in children(child) {
+            match part.kind() {
+                "static" => is_static = true,
+                "asterisk" => is_wildcard = true,
+                "scoped_identifier" | "identifier" => {
+                    target = Some(dotted_scoped(part, source));
+                }
+                _ => {}
+            }
+        }
+        let Some(target) = target else {
+            continue;
+        };
+        if target.is_empty() {
+            continue;
+        }
+        match (is_static, is_wildcard) {
+            (false, false) => {
+                if let Some((_, simple)) = target.rsplit_once('.') {
+                    push_unique(
+                        imports.single_types.entry(simple.to_owned()).or_default(),
+                        target,
+                    );
+                }
+            }
+            (false, true) => {
+                push_unique(&mut imports.wildcard_packages, target);
+            }
+            (true, false) => {
+                if let Some((owner, member)) = target.rsplit_once('.') {
+                    push_unique(
+                        imports.static_members.entry(member.to_owned()).or_default(),
+                        owner.to_owned(),
+                    );
+                }
+            }
+            (true, true) => {
+                push_unique(&mut imports.static_wildcards, target);
+            }
+        }
+    }
+    imports
+}
+
+fn dotted_scoped(node: Node, source: &str) -> String {
+    match node.kind() {
+        "identifier" => node_text(node, source).to_owned(),
+        "scoped_identifier" => {
+            let scope = node
+                .child_by_field_name("scope")
+                .map(|scope| dotted_scoped(scope, source))
+                .unwrap_or_default();
+            let name = node
+                .child_by_field_name("name")
+                .map(|name| node_text(name, source))
+                .unwrap_or("");
+            if scope.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{scope}.{name}")
+            }
+        }
+        _ => node_text(node, source).to_owned(),
+    }
 }
 
 fn collect_constants(node: Node, source: &str, stack: &mut Vec<String>, scope: &mut Scope) {
@@ -598,7 +744,11 @@ fn collect_constants(node: Node, source: &str, stack: &mut Vec<String>, scope: &
         let Some(name) = node.child_by_field_name("name") else {
             return;
         };
-        stack.push(node_text(name, source).to_owned());
+        let type_name = node_text(name, source).to_owned();
+        if node.kind() == "annotation_type_declaration" {
+            scope.local_annotations.insert(type_name.clone());
+        }
+        stack.push(type_name);
         for (_, child) in children(node) {
             collect_constants(child, source, stack, scope);
         }
@@ -619,6 +769,7 @@ fn collect_constants(node: Node, source: &str, stack: &mut Vec<String>, scope: &
                 field,
                 expr,
                 enclosing,
+                file_id: 0,
             });
         return;
     }
@@ -627,8 +778,7 @@ fn collect_constants(node: Node, source: &str, stack: &mut Vec<String>, scope: &
     }
 }
 
-fn constant_declarator(node: Node, source: &str) -> Option<(String, Expr)> {
-    let declaration = node.parent()?;
+pub(crate) fn is_path_constant_decl(declaration: Node, source: &str) -> bool {
     let is_constant = match declaration.kind() {
         "constant_declaration" => true,
         "field_declaration" => {
@@ -636,8 +786,12 @@ fn constant_declarator(node: Node, source: &str) -> Option<(String, Expr)> {
         }
         _ => false,
     };
-    if !is_constant || node.kind() != "variable_declarator" || !is_string_type(declaration, source)
-    {
+    is_constant && is_path_constant_type(declaration, source)
+}
+
+fn constant_declarator(node: Node, source: &str) -> Option<(String, Expr)> {
+    let declaration = node.parent()?;
+    if node.kind() != "variable_declarator" || !is_path_constant_decl(declaration, source) {
         return None;
     }
     let name = node.child_by_field_name("name")?;
@@ -648,7 +802,7 @@ fn constant_declarator(node: Node, source: &str) -> Option<(String, Expr)> {
     ))
 }
 
-fn is_string_type(declaration: Node, source: &str) -> bool {
+fn is_path_constant_type(declaration: Node, source: &str) -> bool {
     let Some(ty) = declaration.child_by_field_name("type") else {
         return false;
     };
@@ -658,7 +812,19 @@ fn is_string_type(declaration: Node, source: &str) -> bool {
     {
         return false;
     }
-    last_identifier(ty, source) == "String"
+    matches!(
+        last_identifier(ty, source).as_str(),
+        "String" | "char" | "Character"
+    )
+}
+
+pub(crate) fn eval_path_node(
+    node: Node,
+    source: &str,
+    scope: &Scope,
+    enclosing: &[String],
+) -> Result<String, String> {
+    eval_path(node, source, scope, enclosing, &mut Vec::new())
 }
 
 fn eval_path(
@@ -668,32 +834,60 @@ fn eval_path(
     enclosing: &[String],
     stack: &mut Vec<(String, String)>,
 ) -> Result<String, String> {
-    let raw = eval(&expression(node, source), scope, enclosing, stack)?;
+    let raw = eval(&expression(node, source), scope, enclosing, 0, stack)?;
     Ok(as_path(&raw))
+}
+
+enum Lookup<'a> {
+    Found(&'a Constant),
+    Missing,
+    Ambiguous(String),
 }
 
 fn eval(
     expr: &Expr,
     scope: &Scope,
     enclosing: &[String],
+    file_id: usize,
     stack: &mut Vec<(String, String)>,
 ) -> Result<String, String> {
     match expr {
         Expr::Literal(value) => Ok(value.clone()),
         Expr::Concat(left, right) => Ok(format!(
             "{}{}",
-            eval(left, scope, enclosing, stack)?,
-            eval(right, scope, enclosing, stack)?
+            eval(left, scope, enclosing, file_id, stack)?,
+            eval(right, scope, enclosing, file_id, stack)?
         )),
         Expr::Invalid(message) => Err(message.clone()),
-        Expr::Name(name) => {
-            let constant = resolve_simple(scope, name, enclosing)?;
-            eval_constant(constant, scope, stack)
-        }
-        Expr::Qualified { owner, field } => {
-            let constant = resolve_qualified(scope, owner, field)?;
-            eval_constant(constant, scope, stack)
-        }
+        Expr::Name(name) => match lookup_simple(scope, name, enclosing) {
+            Lookup::Found(constant) => eval_constant(constant, scope, stack),
+            Lookup::Ambiguous(error) => Err(error),
+            Lookup::Missing => {
+                if let Some(value) = lookup_imported_simple(scope, file_id, name) {
+                    return Ok(value.to_owned());
+                }
+                if let Some(value) = lookup_config_simple(scope, file_id, name) {
+                    return Ok(value.to_owned());
+                }
+                Err(format!("constant `{name}` is not defined in this file"))
+            }
+        },
+        Expr::Qualified { owner, field } => match lookup_qualified(scope, owner, field) {
+            Lookup::Found(constant) => eval_constant(constant, scope, stack),
+            Lookup::Ambiguous(error) => Err(error),
+            Lookup::Missing => {
+                if let Some(value) = lookup_imported_qualified(scope, file_id, owner, field) {
+                    return Ok(value.to_owned());
+                }
+                if let Some(value) = lookup_config_qualified(scope, file_id, owner, field) {
+                    return Ok(value.to_owned());
+                }
+                Err(format!(
+                    "constant `{}` is not defined in this file",
+                    dotted(owner, field)
+                ))
+            }
+        },
     }
 }
 
@@ -710,19 +904,23 @@ fn eval_constant(
         ));
     }
     stack.push(key);
-    let value = eval(&constant.expr, scope, &constant.enclosing, stack);
+    let value = eval(
+        &constant.expr,
+        scope,
+        &constant.enclosing,
+        constant.file_id,
+        stack,
+    );
     stack.pop();
     value
 }
 
-fn resolve_simple<'a>(
-    scope: &'a Scope,
-    name: &str,
-    enclosing: &[String],
-) -> Result<&'a Constant, String> {
+fn lookup_simple<'a>(scope: &'a Scope, name: &str, enclosing: &[String]) -> Lookup<'a> {
     for owner in enclosing {
-        if let Some(found) = unique(scope, owner, name)? {
-            return Ok(found);
+        match unique(scope, owner, name) {
+            Ok(Some(found)) => return Lookup::Found(found),
+            Ok(None) => {}
+            Err(error) => return Lookup::Ambiguous(error),
         }
     }
     let mut hits: Vec<&Constant> = scope
@@ -732,8 +930,8 @@ fn resolve_simple<'a>(
         .filter(|constant| constant.field == name)
         .collect();
     match hits.len() {
-        1 => Ok(hits.remove(0)),
-        0 => Err(format!("constant `{name}` is not defined in this file")),
+        1 => Lookup::Found(hits.remove(0)),
+        0 => Lookup::Missing,
         _ => {
             hits.sort_by_key(|constant| constant.owner.as_str());
             let owners = hits
@@ -741,31 +939,220 @@ fn resolve_simple<'a>(
                 .map(|constant| constant.owner.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(format!(
+            Lookup::Ambiguous(format!(
                 "constant `{name}` is ambiguous in this file ({owners})"
             ))
         }
     }
 }
 
-fn resolve_qualified<'a>(
-    scope: &'a Scope,
+fn lookup_qualified<'a>(scope: &'a Scope, owner: &str, field: &str) -> Lookup<'a> {
+    match unique(scope, owner, field) {
+        Ok(Some(found)) => return Lookup::Found(found),
+        Ok(None) => {}
+        Err(error) => return Lookup::Ambiguous(error),
+    }
+    let simple = owner.rsplit('.').next().unwrap_or(owner);
+    if simple != owner {
+        match unique(scope, simple, field) {
+            Ok(Some(found)) => return Lookup::Found(found),
+            Ok(None) => {}
+            Err(error) => return Lookup::Ambiguous(error),
+        }
+    }
+    Lookup::Missing
+}
+
+fn lookup_imported_simple(scope: &Scope, file_id: usize, name: &str) -> Option<&'static str> {
+    let ctx = scope.files.get(file_id)?;
+    if let Some(owners) = ctx.imports.static_members.get(name) {
+        for owner in owners {
+            if let Some(value) = builtin_constant(owner, name) {
+                return Some(value);
+            }
+        }
+    }
+    for owner in &ctx.imports.static_wildcards {
+        if let Some(value) = builtin_constant(owner, name) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn lookup_imported_qualified(
+    scope: &Scope,
+    file_id: usize,
     owner: &str,
     field: &str,
-) -> Result<&'a Constant, String> {
-    if let Some(found) = unique(scope, owner, field)? {
-        return Ok(found);
+) -> Option<&'static str> {
+    if owner.contains('.') {
+        return builtin_constant(owner, field);
+    }
+    let ctx = scope.files.get(file_id)?;
+    if let Some(fqns) = ctx.imports.single_types.get(owner) {
+        for fqn in fqns {
+            if let Some(value) = builtin_constant(fqn, field) {
+                return Some(value);
+            }
+        }
+    }
+    for pkg in &ctx.imports.wildcard_packages {
+        let fqn = format!("{pkg}.{owner}");
+        if let Some(value) = builtin_constant(&fqn, field) {
+            return Some(value);
+        }
+    }
+    if !ctx.package.is_empty() {
+        let fqn = format!("{}.{owner}", ctx.package);
+        if let Some(value) = builtin_constant(&fqn, field) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn lookup_config_simple<'a>(scope: &'a Scope, file_id: usize, name: &str) -> Option<&'a str> {
+    if scope.config_constants.is_empty() {
+        return None;
+    }
+    if let Some(ctx) = scope.files.get(file_id) {
+        if let Some(owners) = ctx.imports.static_members.get(name) {
+            for owner in owners {
+                if let Some(value) = scope.config_constants.get(&dotted(owner, name)) {
+                    return Some(value.as_str());
+                }
+                let simple = owner.rsplit('.').next().unwrap_or(owner);
+                if let Some(value) = scope.config_constants.get(&dotted(simple, name)) {
+                    return Some(value.as_str());
+                }
+            }
+        }
+        for owner in &ctx.imports.static_wildcards {
+            if let Some(value) = scope.config_constants.get(&dotted(owner, name)) {
+                return Some(value.as_str());
+            }
+            let simple = owner.rsplit('.').next().unwrap_or(owner);
+            if let Some(value) = scope.config_constants.get(&dotted(simple, name)) {
+                return Some(value.as_str());
+            }
+        }
+    }
+    scope.config_constants.get(name).map(String::as_str)
+}
+
+fn lookup_config_qualified<'a>(
+    scope: &'a Scope,
+    file_id: usize,
+    owner: &str,
+    field: &str,
+) -> Option<&'a str> {
+    if scope.config_constants.is_empty() {
+        return None;
+    }
+    if let Some(value) = scope.config_constants.get(&dotted(owner, field)) {
+        return Some(value.as_str());
+    }
+    if !owner.contains('.')
+        && let Some(ctx) = scope.files.get(file_id)
+    {
+        if let Some(fqns) = ctx.imports.single_types.get(owner) {
+            for fqn in fqns {
+                if let Some(value) = scope.config_constants.get(&dotted(fqn, field)) {
+                    return Some(value.as_str());
+                }
+            }
+        }
+        for pkg in &ctx.imports.wildcard_packages {
+            let fqn = format!("{pkg}.{owner}.{field}");
+            if let Some(value) = scope.config_constants.get(&fqn) {
+                return Some(value.as_str());
+            }
+        }
+        if !ctx.package.is_empty() {
+            let fqn = format!("{}.{owner}.{field}", ctx.package);
+            if let Some(value) = scope.config_constants.get(&fqn) {
+                return Some(value.as_str());
+            }
+        }
     }
     let simple = owner.rsplit('.').next().unwrap_or(owner);
     if simple != owner
-        && let Some(found) = unique(scope, simple, field)?
+        && let Some(value) = scope.config_constants.get(&dotted(simple, field))
     {
-        return Ok(found);
+        return Some(value.as_str());
     }
-    Err(format!(
-        "constant `{}` is not defined in this file",
-        dotted(owner, field)
-    ))
+    None
+}
+
+/// Compile-time literal constants from well-known Java utility libraries.
+/// Only consulted when the declaring file explicitly imports the owner or
+/// spells its fully qualified name.
+fn builtin_constant(fqn: &str, field: &str) -> Option<&'static str> {
+    match fqn {
+        "cn.hutool.core.text.CharPool" | "cn.hutool.core.util.CharUtil" => match field {
+            "SPACE" => Some(" "),
+            "TAB" => Some("\t"),
+            "DOT" => Some("."),
+            "SLASH" => Some("/"),
+            "BACKSLASH" => Some("\\"),
+            "CR" => Some("\r"),
+            "LF" => Some("\n"),
+            "DASHED" => Some("-"),
+            "UNDERLINE" => Some("_"),
+            "COMMA" => Some(","),
+            "DELIM_START" => Some("{"),
+            "DELIM_END" => Some("}"),
+            "BRACKET_START" => Some("["),
+            "BRACKET_END" => Some("]"),
+            "DOUBLE_QUOTES" => Some("\""),
+            "SINGLE_QUOTE" => Some("'"),
+            "AMP" => Some("&"),
+            "COLON" => Some(":"),
+            "AT" => Some("@"),
+            _ => None,
+        },
+        "cn.hutool.core.text.StrPool" | "cn.hutool.core.util.StrUtil" => match field {
+            "C_SPACE" | "SPACE" => Some(" "),
+            "C_TAB" | "TAB" => Some("\t"),
+            "C_DOT" | "DOT" => Some("."),
+            "DOUBLE_DOT" => Some(".."),
+            "C_SLASH" | "SLASH" => Some("/"),
+            "C_BACKSLASH" | "BACKSLASH" => Some("\\"),
+            "C_CR" | "CR" => Some("\r"),
+            "C_LF" | "LF" => Some("\n"),
+            "CRLF" => Some("\r\n"),
+            "DASHED" => Some("-"),
+            "C_UNDERLINE" | "UNDERLINE" => Some("_"),
+            "C_COMMA" | "COMMA" => Some(","),
+            "C_DELIM_START" | "DELIM_START" => Some("{"),
+            "C_DELIM_END" | "DELIM_END" => Some("}"),
+            "C_BRACKET_START" | "BRACKET_START" => Some("["),
+            "C_BRACKET_END" | "BRACKET_END" => Some("]"),
+            "C_COLON" | "COLON" => Some(":"),
+            "C_AT" | "AT" => Some("@"),
+            "DOUBLE_QUOTES" => Some("\""),
+            "SINGLE_QUOTE" => Some("'"),
+            "AMP" => Some("&"),
+            "EMPTY" => Some(""),
+            "EMPTY_JSON" => Some("{}"),
+            "HTML_NBSP" => Some("&nbsp;"),
+            "HTML_AMP" => Some("&amp;"),
+            "HTML_QUOTE" => Some("&quot;"),
+            "HTML_APOS" => Some("&apos;"),
+            "HTML_LT" => Some("&lt;"),
+            "HTML_GT" => Some("&gt;"),
+            _ => None,
+        },
+        "org.apache.commons.lang3.StringUtils" => match field {
+            "EMPTY" => Some(""),
+            "SPACE" => Some(" "),
+            "LF" => Some("\n"),
+            "CR" => Some("\r"),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn unique<'a>(scope: &'a Scope, owner: &str, field: &str) -> Result<Option<&'a Constant>, String> {
@@ -785,6 +1172,10 @@ fn expression(node: Node, source: &str) -> Expr {
     let node = visible(node);
     match node.kind() {
         "string_literal" => match java_string(node, source) {
+            Ok(value) => Expr::Literal(value),
+            Err(message) => Expr::Invalid(message),
+        },
+        "character_literal" => match java_char(node, source) {
             Ok(value) => Expr::Literal(value),
             Err(message) => Expr::Invalid(message),
         },
@@ -856,6 +1247,22 @@ fn java_string(node: Node, source: &str) -> Result<String, String> {
     }
 }
 
+fn java_char(node: Node, source: &str) -> Result<String, String> {
+    let raw = node_text(node, source);
+    let inner = raw
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .ok_or_else(|| format!("invalid character literal `{raw}`"))?;
+    if inner.starts_with('\\') {
+        return decode_escape(inner);
+    }
+    let mut chars = inner.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Ok(ch.to_string()),
+        _ => Err(format!("invalid character literal `{raw}`")),
+    }
+}
+
 fn decode_escape(raw: &str) -> Result<String, String> {
     let body = raw
         .strip_prefix('\\')
@@ -872,8 +1279,8 @@ fn decode_escape(raw: &str) -> Result<String, String> {
         other if other.starts_with("u{") && other.ends_with('}') => {
             return code_point(&other[2..other.len() - 1]);
         }
-        other if other.starts_with('u') => return code_point(&other[1..]),
-        other if other.chars().all(|ch| ('0'..='7').contains(&ch)) => {
+        other if other.starts_with('u') => return code_point(other.trim_start_matches('u')),
+        other if !other.is_empty() && other.chars().all(|ch| ('0'..='7').contains(&ch)) => {
             return octal(other);
         }
         _ => return Err(format!("unsupported escape `{raw}` in a path constant")),

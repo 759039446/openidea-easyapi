@@ -7,12 +7,13 @@ use crate::export::{
     sample_text_of, typescript, xml_example, yaml_example,
 };
 use crate::integrations::{upload_apifox, upload_yapi};
-use crate::java::analyze;
+use crate::java::{EndpointScanner, analyze};
 use crate::model::{ApiFile, Operation};
 use openidea_plugin::{
     ContentTab, ContextValue, Error, HttpRequest, Invocation, Location, NotificationLevel,
     PickItem, Position, Range, endpoints::Endpoint, host,
 };
+use std::collections::BTreeMap;
 
 pub fn run(id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
     refresh_target(ctx);
@@ -125,15 +126,13 @@ pub fn endpoints(ctx: &Invocation) -> Result<Vec<Endpoint>, Error> {
     paths.dedup();
     paths.truncate(500);
     let mut listed = Vec::new();
+    let mut scanner = EndpointScanner::new(&config);
+    let mut load = |name: &str| load_types(ctx, name);
     for path in paths {
         let Ok(text) = project.read_file(&path) else {
             continue;
         };
-        let mut load = |name: &str| load_types(ctx, name);
-        let Ok(api) = analyze(&path, &text, None, &config, &mut load) else {
-            continue;
-        };
-        for operation in api.operations {
+        for operation in scanner.scan_file(&path, &text, &mut load) {
             let verbs: Vec<Option<String>> = if operation.http_methods.is_empty() {
                 vec![None]
             } else {
@@ -369,10 +368,7 @@ fn call_api(ctx: &Invocation) -> Result<Option<String>, Error> {
     } else {
         format!("\n{note}")
     };
-    if operation
-        .body_content
-        .contains("multipart")
-    {
+    if operation.body_content.contains("multipart") {
         host::notify(
             NotificationLevel::Info,
             "Call API",
@@ -436,9 +432,7 @@ fn call_api(ctx: &Invocation) -> Result<Option<String>, Error> {
         })
         .collect();
     if !cookies.is_empty() {
-        request
-            .headers
-            .push(("Cookie".into(), cookies.join("; ")));
+        request.headers.push(("Cookie".into(), cookies.join("; ")));
     }
     if let Some(body) = &operation.body {
         let content = if operation.body_content.is_empty() {
@@ -574,8 +568,14 @@ fn parse_selection(ctx: &Invocation) -> Result<ApiFile, Error> {
     }
     let mut combined: Option<ApiFile> = None;
     let mut errors = Vec::new();
+    let mut type_cache: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for source in &sources {
-        let mut load = |name: &str| load_types(ctx, name);
+        let mut load = |name: &str| {
+            type_cache
+                .entry(name.to_owned())
+                .or_insert_with(|| load_types(ctx, name))
+                .clone()
+        };
         match analyze(&source.path, &source.text, source.caret, &config, &mut load) {
             Ok(mut api) => {
                 if !config.load_error.is_empty() && !api.warnings.contains(&config.load_error) {
@@ -1307,6 +1307,7 @@ mod tests {
             let stem = path.file_stem().unwrap().to_string_lossy();
             let result = copy_source(&source, line, column);
             if let Ok(expected) = fs::read_to_string(dir.join(format!("{stem}.url"))) {
+                let expected = expected.replace("\r\n", "\n");
                 let copied = result.unwrap_or_else(|err| panic!("{}: {err}", path.display()));
                 assert_eq!(
                     copied.as_deref(),
@@ -1333,6 +1334,7 @@ mod tests {
                     );
                 }
             } else if let Ok(expected) = fs::read_to_string(dir.join(format!("{stem}.err"))) {
+                let expected = expected.replace("\r\n", "\n");
                 let err = result.expect_err(&path.display().to_string());
                 assert_eq!(
                     err.to_string(),

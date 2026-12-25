@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
 use super::parse::{
-    Mapping, alias_for_map, annotation_arguments, annotation_declaration, annotation_name,
-    annotations, children, constants, merge_scope, node_text, parse_tree, read_mapping, visible,
+    Mapping, Scope, alias_for_map, annotation_arguments, annotation_declaration, annotation_name,
+    annotations, children, constants, eval_path_node, is_path_constant_decl, merge_scope,
+    new_parser, node_text, parse_tree, parse_with, read_mapping, visible,
 };
 use super::{offset, position};
 use crate::config::Config;
@@ -33,6 +34,7 @@ pub fn analyze(
         types: Vec::new(),
         files: BTreeMap::new(),
         seen: BTreeSet::new(),
+        loaded_names: BTreeSet::new(),
         diagnostics: Vec::new(),
         load,
     };
@@ -352,6 +354,8 @@ struct World<'a> {
     types: Vec<JType>,
     files: BTreeMap<String, String>,
     seen: BTreeSet<String>,
+    /// Simple type names already passed to `load` (positive and negative cache).
+    loaded_names: BTreeSet<String>,
     diagnostics: Vec<String>,
     load: &'a mut dyn FnMut(&str) -> Vec<(String, String)>,
 }
@@ -381,6 +385,7 @@ struct JType {
     meta_present: bool,
     meta_paths: Vec<String>,
     meta_methods: Vec<HttpMethod>,
+    meta_aliases: BTreeMap<String, String>,
     /// `@RestController` (or `@ResponseBody` on the type) means JSON/body responses.
     rest: bool,
     description: String,
@@ -516,36 +521,62 @@ fn ingest(world: &mut World, path: &str, source: &str) -> Result<(), String> {
     let tree = parse_tree(source)?;
     let root = tree.root_node();
     let mut scope = constants(root, source);
-    preload(root, source, &mut scope, world.load, &mut BTreeSet::new())?;
+    scope.set_config_constants(&world.config.constants);
+    let mut seen_files = BTreeSet::new();
+    seen_files.insert(path.to_owned());
+    preload(
+        root,
+        source,
+        &mut scope,
+        world.load,
+        &mut BTreeSet::new(),
+        &mut seen_files,
+    )?;
     let package = package_of(root, source);
     let mut stack = Vec::new();
-    collect_types(world, root, root, source, &scope, path, &package, &mut stack);
+    collect_types(
+        world, root, root, source, &scope, path, &package, &mut stack,
+    );
     Ok(())
 }
 
 fn preload(
     root: Node,
     source: &str,
-    scope: &mut super::parse::Scope,
+    scope: &mut Scope,
     load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
-    seen: &mut BTreeSet<String>,
+    seen_owners: &mut BTreeSet<String>,
+    seen_files: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let mut owners = Vec::new();
     owners_in(root, source, &mut owners);
     owners.sort();
     owners.dedup();
     for owner in owners {
-        if !seen.insert(owner.clone()) {
+        if is_ignored_preload_owner(&owner) || !seen_owners.insert(owner.clone()) {
             continue;
         }
-        for (path, text) in load(&owner) {
+        for (loaded_path, text) in load(&owner) {
+            if !seen_files.insert(loaded_path) {
+                continue;
+            }
             let tree = parse_tree(&text)?;
             merge_scope(scope, constants(tree.root_node(), &text));
-            preload(tree.root_node(), &text, scope, load, seen)?;
-            let _ = path;
+            preload(
+                tree.root_node(),
+                &text,
+                scope,
+                load,
+                seen_owners,
+                seen_files,
+            )?;
         }
     }
     Ok(())
+}
+
+fn is_ignored_preload_owner(name: &str) -> bool {
+    matches!(name, "RequestMethod" | "MediaType")
 }
 
 fn owners_in(node: Node, source: &str, into: &mut Vec<String>) {
@@ -553,23 +584,125 @@ fn owners_in(node: Node, source: &str, into: &mut Vec<String>) {
         owner_names(node, source, into);
         return;
     }
+    if node.kind() == "import_declaration" {
+        collect_static_import_owner(node, source, into);
+        return;
+    }
+    if is_path_constant_decl(node, source) {
+        for (_, child) in children(node) {
+            if child.kind() == "variable_declarator"
+                && let Some(value) = child.child_by_field_name("value")
+            {
+                owner_names(value, source, into);
+            }
+        }
+        return;
+    }
     for (_, child) in children(node) {
         owners_in(child, source, into);
     }
 }
 
-fn owner_names(node: Node, source: &str, into: &mut Vec<String>) {
-    if node.kind() == "field_access"
-        && let Some(object) = node.child_by_field_name("object")
-    {
-        let object = visible(object);
-        if object.kind() == "identifier" {
-            into.push(node_text(object, source).to_owned());
+fn collect_static_import_owner(node: Node, source: &str, into: &mut Vec<String>) {
+    let mut is_static = false;
+    let mut is_wildcard = false;
+    let mut target = None;
+    for (_, part) in children(node) {
+        match part.kind() {
+            "static" => is_static = true,
+            "asterisk" => is_wildcard = true,
+            "scoped_identifier" | "identifier" => {
+                target = Some(dotted(part, source));
+            }
+            _ => {}
         }
+    }
+    if !is_static {
+        return;
+    }
+    let Some(target) = target else {
+        return;
+    };
+    let owner_fqn = if is_wildcard {
+        target.as_str()
+    } else if let Some((owner, _)) = target.rsplit_once('.') {
+        owner
+    } else {
+        return;
+    };
+    if is_standard_library_prefix(owner_fqn) {
+        return;
+    }
+    if let Some(simple) = owner_fqn
+        .split('.')
+        .find(|part| part.chars().next().is_some_and(char::is_uppercase))
+    {
+        into.push(simple.to_owned());
+    }
+}
+
+fn is_standard_library_prefix(fqn: &str) -> bool {
+    [
+        "java.",
+        "javax.",
+        "jakarta.",
+        "org.springframework.",
+        "cn.hutool.",
+        "org.apache.commons.",
+        "org.junit.",
+        "org.mockito.",
+        "org.assertj.",
+    ]
+    .iter()
+    .any(|prefix| fqn.starts_with(prefix))
+}
+
+fn owner_names(node: Node, source: &str, into: &mut Vec<String>) {
+    if node.kind() == "field_access" {
+        if let Some(object) = node.child_by_field_name("object") {
+            let object = visible(object);
+            match object.kind() {
+                "identifier" => {
+                    into.push(node_text(object, source).to_owned());
+                }
+                "field_access" => {
+                    if let Some(owner) = owner_from_qualified(object, source) {
+                        into.push(owner);
+                    }
+                }
+                _ => owner_names(object, source, into),
+            }
+        }
+        return;
     }
     for (_, child) in children(node) {
         owner_names(child, source, into);
     }
+}
+
+fn owner_from_qualified(node: Node, source: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    fn collect(node: Node, source: &str, parts: &mut Vec<String>) {
+        let node = visible(node);
+        match node.kind() {
+            "identifier" => parts.push(node_text(node, source).to_owned()),
+            "field_access" => {
+                if let Some(object) = node.child_by_field_name("object") {
+                    collect(object, source, parts);
+                }
+                if let Some(field) = node.child_by_field_name("field") {
+                    parts.push(node_text(field, source).to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    collect(node, source, &mut parts);
+    // For `com.example.ApiPaths` pick `ApiPaths`; for `Outer.Inner` pick `Outer`.
+    parts
+        .iter()
+        .find(|part| part.chars().next().is_some_and(char::is_uppercase))
+        .cloned()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -683,9 +816,10 @@ fn extract_type<'a>(
         meta_present: false,
         meta_paths: Vec::new(),
         meta_methods: Vec::new(),
-        rest: type_annotations.iter().any(|simple| {
-            simple == "RestController" || simple == "ResponseBody"
-        }),
+        meta_aliases: BTreeMap::new(),
+        rest: type_annotations
+            .iter()
+            .any(|simple| simple == "RestController" || simple == "ResponseBody"),
         cors: annotations(node).into_iter().find_map(|annotation| {
             (annotation_name(annotation, source) == "CrossOrigin")
                 .then(|| cors_of(&annotation, source))
@@ -703,11 +837,17 @@ fn extract_type<'a>(
             continue;
         }
         ty.outbound = true;
-        if let Some(path) = ann_string(&annotation, source, &["path"])
-            && ty.class_paths.is_empty()
-        {
-            ty.class_paths.push(path);
-            ty.class_mapping = true;
+        match feign_path(&annotation, source, scope, &enclosing) {
+            Ok(Some(path)) if ty.class_paths.is_empty() => {
+                ty.class_paths.push(path);
+                ty.class_mapping = true;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if ty.class_error.is_none() {
+                    ty.class_error = Some(error);
+                }
+            }
         }
     }
     if kind == Kind::Annotation {
@@ -715,6 +855,7 @@ fn extract_type<'a>(
             !ty.class_paths.is_empty() || !ty.class_methods.is_empty() || mapping.0.present;
         ty.meta_paths = ty.class_paths.clone();
         ty.meta_methods = ty.class_methods.clone();
+        ty.meta_aliases = alias_for_map(node, source);
         ty.class_paths.clear();
         ty.class_methods.clear();
         ty.class_produces.clear();
@@ -797,7 +938,7 @@ fn extract_method(
             cors = Some(cors_of(&annotation, source));
         }
         let handled = spring::mapping_spec(&simple).is_some()
-            || annotation_declaration(root, &simple, source).is_some()
+            || scope.has_local_annotation(&simple)
             || matches!(
                 simple.as_str(),
                 "ResponseBody" | "ResponseStatus" | "CrossOrigin" | "ModelAttribute"
@@ -1117,17 +1258,23 @@ fn apply_external(world: &mut World) -> Result<(), String> {
         };
         let paths = meta.meta_paths.clone();
         let methods = meta.meta_methods.clone();
-        let file = world
-            .files
-            .get(&world.types[type_index].path)
-            .cloned()
-            .unwrap_or_default();
+        let aliases = meta.meta_aliases.clone();
+        let file_path = world.types[type_index].path.clone();
+        let file = world.files.get(&file_path).cloned().unwrap_or_default();
         let start = world.types[type_index].methods[method_index].start;
-        let use_paths = use_site_paths(&file, start, &name);
+        let use_args = use_site_args(
+            &file_path,
+            &file,
+            start,
+            &name,
+            &aliases,
+            world.config,
+            world.load,
+        );
         let method = &mut world.types[type_index].methods[method_index];
-        match use_paths {
+        match use_args {
             Err(error) => method.error = Some(error),
-            Ok(use_paths) => {
+            Ok((use_paths, use_methods)) => {
                 method.mapping.present = true;
                 if use_paths.is_empty() {
                     method.mapping.paths.extend(paths);
@@ -1135,7 +1282,11 @@ fn apply_external(world: &mut World) -> Result<(), String> {
                     method.mapping.paths.extend(use_paths);
                 }
                 if method.mapping.methods.is_empty() {
-                    method.mapping.methods.extend(methods);
+                    if use_methods.is_empty() {
+                        method.mapping.methods.extend(methods);
+                    } else {
+                        method.mapping.methods.extend(use_methods);
+                    }
                 }
             }
         }
@@ -1154,23 +1305,46 @@ fn apply_external(world: &mut World) -> Result<(), String> {
     Ok(())
 }
 
-fn use_site_paths(source: &str, start: usize, annotation: &str) -> Result<Vec<String>, String> {
+fn use_site_args(
+    path: &str,
+    source: &str,
+    start: usize,
+    annotation: &str,
+    external_aliases: &BTreeMap<String, String>,
+    config: &Config,
+    load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+) -> Result<(Vec<String>, Vec<HttpMethod>), String> {
     let tree = parse_tree(source)?;
     let root = tree.root_node();
     let Some(method) = find_method(root, start) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
-    let scope = constants(root, source);
+    let mut scope = constants(root, source);
+    scope.set_config_constants(&config.constants);
+    let mut seen_files = BTreeSet::new();
+    seen_files.insert(path.to_owned());
+    let _ = preload(
+        root,
+        source,
+        &mut scope,
+        load,
+        &mut BTreeSet::new(),
+        &mut seen_files,
+    );
     let enclosing = enclosing_of(method, source);
     for node in annotations(method) {
         if annotation_name(node, source) == annotation {
-            let aliases = annotation_declaration(root, annotation, source)
-                .map(|decl| alias_for_map(decl, source))
-                .unwrap_or_default();
-            return Ok(annotation_arguments(node, source, &scope, &enclosing, &aliases)?.0);
+            let aliases = if external_aliases.is_empty() {
+                annotation_declaration(root, annotation, source)
+                    .map(|decl| alias_for_map(decl, source))
+                    .unwrap_or_default()
+            } else {
+                external_aliases.clone()
+            };
+            return annotation_arguments(node, source, &scope, &enclosing, &aliases);
         }
     }
-    Ok(Vec::new())
+    Ok((Vec::new(), Vec::new()))
 }
 
 fn find_method(node: Node, start: usize) -> Option<Node> {
@@ -1200,7 +1374,11 @@ fn enclosing_of(node: Node, source: &str) -> Vec<String> {
 }
 
 fn ensure(world: &mut World, simple: &str) {
-    if simple.is_empty() || is_builtin(simple) || world.types.iter().any(|ty| ty.name == simple) {
+    if simple.is_empty()
+        || is_builtin(simple)
+        || world.types.iter().any(|ty| ty.name == simple)
+        || !world.loaded_names.insert(simple.to_owned())
+    {
         return;
     }
     let files = (world.load)(simple);
@@ -1209,6 +1387,34 @@ fn ensure(world: &mut World, simple: &str) {
             world.types.push(placeholder(&path, simple, &error));
         }
     }
+}
+
+fn feign_path(
+    annotation: &Node,
+    source: &str,
+    scope: &Scope,
+    enclosing: &[String],
+) -> Result<Option<String>, String> {
+    let Some(args) = annotation.child_by_field_name("arguments") else {
+        return Ok(None);
+    };
+    for (_, child) in children(args) {
+        if child.kind() != "element_value_pair" {
+            continue;
+        }
+        let Some(key) = child.child_by_field_name("key") else {
+            continue;
+        };
+        if node_text(key, source) != "path" {
+            continue;
+        }
+        let Some(value) = child.child_by_field_name("value") else {
+            return Ok(None);
+        };
+        let path = eval_path_node(visible(value), source, scope, enclosing)?;
+        return Ok((!path.is_empty()).then_some(path));
+    }
+    Ok(None)
 }
 
 fn placeholder(path: &str, name: &str, _error: &str) -> JType {
@@ -1235,6 +1441,7 @@ fn placeholder(path: &str, name: &str, _error: &str) -> JType {
         meta_present: false,
         meta_paths: Vec::new(),
         meta_methods: Vec::new(),
+        meta_aliases: BTreeMap::new(),
         rest: false,
         cors: None,
         description: String::new(),
@@ -1364,17 +1571,15 @@ fn operation_of(
     };
     if !versions.is_empty()
         && !parameters.iter().any(|parameter| {
-            parameter.location == ParamIn::Header && parameter.name.eq_ignore_ascii_case("API-Version")
+            parameter.location == ParamIn::Header
+                && parameter.name.eq_ignore_ascii_case("API-Version")
         })
     {
         parameters.push(Parameter {
             name: "API-Version".into(),
             location: ParamIn::Header,
             required: true,
-            description: format!(
-                "Spring API version; allowed: {}",
-                versions.join(", ")
-            ),
+            description: format!("Spring API version; allowed: {}", versions.join(", ")),
             schema: Schema::string(),
             style: None,
         });
@@ -1425,7 +1630,10 @@ fn operation_of(
             ),
         );
     }
-    let media_consumes: Vec<&String> = consumes.iter().filter(|media| media.contains('/')).collect();
+    let media_consumes: Vec<&String> = consumes
+        .iter()
+        .filter(|media| media.contains('/'))
+        .collect();
     if body.is_some() && media_consumes.len() > 1 {
         warn(
             built,
@@ -1439,7 +1647,10 @@ fn operation_of(
             ),
         );
     }
-    let media_produces: Vec<&String> = produces.iter().filter(|media| media.contains('/')).collect();
+    let media_produces: Vec<&String> = produces
+        .iter()
+        .filter(|media| media.contains('/'))
+        .collect();
     if media_produces.len() > 1 {
         warn(
             built,
@@ -1558,16 +1769,14 @@ fn operation_of(
             }
             versions
         },
-        cors: method
-            .cors
-            .clone()
-            .or_else(|| ty.cors.clone())
-            .map(|cors| crate::model::CorsPolicy {
+        cors: method.cors.clone().or_else(|| ty.cors.clone()).map(|cors| {
+            crate::model::CorsPolicy {
                 origins: cors.origins,
                 methods: cors.methods,
                 headers: cors.headers,
                 credentials: cors.credentials,
-            }),
+            }
+        }),
         deprecated: method.deprecated,
         authenticated: method.authenticated
             || method.unhandled.iter().any(|name| {
@@ -1642,10 +1851,7 @@ fn bind_param(
         || param.annotations.iter().any(|name| {
             matches!(
                 name.as_str(),
-                "AuthenticationPrincipal"
-                    | "RequestAttribute"
-                    | "SessionAttribute"
-                    | "Context"
+                "AuthenticationPrincipal" | "RequestAttribute" | "SessionAttribute" | "Context"
             )
         })
     {
@@ -1813,7 +2019,11 @@ fn bind_param(
         body_content.clear();
         return Ok(());
     }
-    if param.annotations.iter().any(|name| name == "ModelAttribute") {
+    if param
+        .annotations
+        .iter()
+        .any(|name| name == "ModelAttribute")
+    {
         let prefix = param_name(param, &["ModelAttribute"]).unwrap_or_else(|| param.name.clone());
         expand_query(
             world,
@@ -3777,11 +3987,7 @@ fn response_status_of(annotation: &Node, source: &str) -> Option<u16> {
 }
 
 fn resolve_http_status(raw: &str) -> Option<u16> {
-    let name = raw
-        .rsplit(['.', ':'])
-        .next()
-        .unwrap_or(raw)
-        .trim();
+    let name = raw.rsplit(['.', ':']).next().unwrap_or(raw).trim();
     match name {
         "CONTINUE" => Some(100),
         "OK" => Some(200),
@@ -3925,11 +4131,7 @@ fn resolve_media_type(raw: &str) -> String {
     if trimmed.contains('/') {
         return trimmed.to_owned();
     }
-    let name = trimmed
-        .rsplit(['.', ':'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
+    let name = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed).trim();
     match name {
         "APPLICATION_JSON_VALUE" | "APPLICATION_JSON" => "application/json".into(),
         "APPLICATION_JSON_UTF8_VALUE" => "application/json;charset=UTF-8".into(),
@@ -4197,6 +4399,961 @@ fn collect_ancestors(
         out.push(parent);
         collect_ancestors(world, parent, seen, out);
     }
+}
+
+/// Lightweight routing information extracted for OpenIDEA's HTTP Client index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedEndpoint {
+    pub id: String,
+    pub http_methods: Vec<HttpMethod>,
+    pub paths: Vec<String>,
+    pub outbound: bool,
+    pub file: String,
+    pub start_line: u32,
+    pub start_column: u32,
+}
+
+#[derive(Clone)]
+struct CachedConstFile {
+    scope: Scope,
+    owners: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CachedMetaAnnotation {
+    paths: Vec<String>,
+    methods: Vec<HttpMethod>,
+    aliases: BTreeMap<String, String>,
+}
+
+#[derive(Clone)]
+struct LightType {
+    package: String,
+    name: String,
+    kind: Kind,
+    superclass: Option<String>,
+    interfaces: Vec<String>,
+    class_paths: Vec<String>,
+    class_methods: Vec<HttpMethod>,
+    class_mapping: bool,
+    class_error: bool,
+    outbound: bool,
+    methods: Vec<LightMethod>,
+}
+
+#[derive(Clone)]
+struct LightMethod {
+    name: String,
+    param_sig: Vec<String>,
+    mapping: Mapping,
+    has_error: bool,
+    api_ignore: bool,
+    owner_path: String,
+    start_line: u32,
+    start_column: u32,
+}
+
+/// Reusable, low-cost scanner for `EndpointsProvider::endpoints`.
+///
+/// Shares file lookups (positive and negative), parsed constant scopes,
+/// composed mapping annotations, and parsed parent types across all scanned
+/// controller/API files while skipping DTOs, fields, Javadoc prose, and
+/// OpenAPI schema construction.
+pub struct EndpointScanner<'a> {
+    config: &'a Config,
+    parser: Option<tree_sitter::Parser>,
+    type_files_cache: BTreeMap<String, Vec<(String, String)>>,
+    const_file_cache: BTreeMap<String, CachedConstFile>,
+    meta_ann_cache: BTreeMap<String, Option<CachedMetaAnnotation>>,
+    parent_type_cache: BTreeMap<String, Vec<LightType>>,
+}
+
+impl<'a> EndpointScanner<'a> {
+    pub fn new(config: &'a Config) -> Self {
+        Self {
+            config,
+            parser: None,
+            type_files_cache: BTreeMap::new(),
+            const_file_cache: BTreeMap::new(),
+            meta_ann_cache: BTreeMap::new(),
+            parent_type_cache: BTreeMap::new(),
+        }
+    }
+
+    pub fn scan_file(
+        &mut self,
+        path: &str,
+        source: &str,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) -> Vec<ScannedEndpoint> {
+        let Ok(tree) = self.parse(source) else {
+            return Vec::new();
+        };
+        let root = tree.root_node();
+        let scope = self.build_scope(path, root, source, load);
+        let package = package_of(root, source);
+        let mut all_types = Vec::new();
+        let mut stack = Vec::new();
+        self.collect_light_types(
+            root,
+            root,
+            source,
+            &scope,
+            path,
+            &package,
+            &mut stack,
+            &mut all_types,
+            load,
+        );
+        let local_count = all_types.len();
+        if local_count == 0 {
+            return Vec::new();
+        }
+        self.load_light_parents(&mut all_types, load);
+        inherit_light_members(&mut all_types, local_count);
+
+        let mut endpoints = Vec::new();
+        for ty in all_types.into_iter().take(local_count) {
+            if ty.kind == Kind::Annotation || ty.class_error {
+                continue;
+            }
+            let class_paths: Vec<String> =
+                if ty.class_paths.is_empty() && ty.class_methods.is_empty() {
+                    Vec::new()
+                } else {
+                    ty.class_paths
+                        .iter()
+                        .map(|raw| self.config.resolve_placeholder(raw))
+                        .collect()
+                };
+            for method in ty.methods {
+                if method.has_error || !method.mapping.present {
+                    continue;
+                }
+                if self.config.ignores_operation(&ty.name, &method.name) || method.api_ignore {
+                    continue;
+                }
+                let method_paths: Vec<String> = method
+                    .mapping
+                    .paths
+                    .iter()
+                    .map(|raw| self.config.resolve_placeholder(raw))
+                    .collect();
+                let http_methods = effective_methods(&ty.class_methods, &method.mapping.methods);
+                let Ok(urls) = format_url_lines(&class_paths, &method_paths, &http_methods) else {
+                    continue;
+                };
+                let (urls, _) = plain_templates(urls);
+                let paths: Vec<String> = urls
+                    .iter()
+                    .map(|line| {
+                        line.split_once(' ')
+                            .map(|(_, path)| path.to_owned())
+                            .unwrap_or_else(|| line.clone())
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if paths.iter().any(|path| self.config.ignores_path(path)) {
+                    continue;
+                }
+                endpoints.push(ScannedEndpoint {
+                    id: format!("{}.{}", ty.name, method.name),
+                    http_methods,
+                    paths,
+                    outbound: ty.outbound,
+                    file: method.owner_path,
+                    start_line: method.start_line,
+                    start_column: method.start_column,
+                });
+            }
+        }
+        endpoints
+    }
+
+    fn parse(&mut self, source: &str) -> Result<tree_sitter::Tree, String> {
+        if self.parser.is_none() {
+            self.parser = Some(new_parser()?);
+        }
+        parse_with(self.parser.as_mut().expect("parser"), source)
+    }
+
+    fn ensure_loaded(&mut self, simple: &str, load: &mut dyn FnMut(&str) -> Vec<(String, String)>) {
+        if !self.type_files_cache.contains_key(simple) {
+            let files = load(simple);
+            self.type_files_cache.insert(simple.to_owned(), files);
+        }
+    }
+
+    fn load_cached(
+        &mut self,
+        simple: &str,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        self.ensure_loaded(simple, load);
+        self.type_files_cache
+            .get(simple)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn build_scope(
+        &mut self,
+        path: &str,
+        root: Node,
+        source: &str,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) -> Scope {
+        let mut scope = constants(root, source);
+        scope.set_config_constants(&self.config.constants);
+        let mut queue = Vec::new();
+        owners_in(root, source, &mut queue);
+        queue.sort();
+        queue.dedup();
+        let mut seen_owners = BTreeSet::new();
+        let mut seen_files = BTreeSet::new();
+        seen_files.insert(path.to_owned());
+        let mut index = 0;
+        while index < queue.len() {
+            let owner = queue[index].clone();
+            index += 1;
+            if is_ignored_preload_owner(&owner) || !seen_owners.insert(owner.clone()) {
+                continue;
+            }
+            self.ensure_loaded(&owner, load);
+            let file_count = self.type_files_cache.get(&owner).map_or(0, Vec::len);
+            for file_idx in 0..file_count {
+                let const_path = self.type_files_cache[&owner][file_idx].0.clone();
+                if !seen_files.insert(const_path.clone()) {
+                    continue;
+                }
+                if !self.const_file_cache.contains_key(&const_path) {
+                    if self.parser.is_none() {
+                        let Ok(parser) = new_parser() else {
+                            continue;
+                        };
+                        self.parser = Some(parser);
+                    }
+                    let const_text = &self.type_files_cache[&owner][file_idx].1;
+                    let Ok(tree) = parse_with(self.parser.as_mut().expect("parser"), const_text)
+                    else {
+                        continue;
+                    };
+                    let const_root = tree.root_node();
+                    let const_scope = constants(const_root, const_text);
+                    let mut const_owners = Vec::new();
+                    owners_in(const_root, const_text, &mut const_owners);
+                    const_owners.sort();
+                    const_owners.dedup();
+                    self.const_file_cache.insert(
+                        const_path.clone(),
+                        CachedConstFile {
+                            scope: const_scope,
+                            owners: const_owners,
+                        },
+                    );
+                }
+                if let Some(cached) = self.const_file_cache.get(&const_path) {
+                    merge_scope(&mut scope, cached.scope.clone());
+                    for next_owner in &cached.owners {
+                        if !seen_owners.contains(next_owner) {
+                            queue.push(next_owner.clone());
+                        }
+                    }
+                }
+            }
+        }
+        scope
+    }
+
+    fn resolve_meta_annotation(
+        &mut self,
+        simple: &str,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) -> Option<CachedMetaAnnotation> {
+        if is_non_mapping_annotation(simple) {
+            return None;
+        }
+        if let Some(cached) = self.meta_ann_cache.get(simple) {
+            return cached.clone();
+        }
+        // Pre-insert None to guard against cyclic meta-annotations.
+        self.meta_ann_cache.insert(simple.to_owned(), None);
+        let files = self.load_cached(simple, load);
+        for (ann_path, ann_text) in files {
+            let Ok(tree) = self.parse(&ann_text) else {
+                continue;
+            };
+            let ann_root = tree.root_node();
+            let Some(decl) = annotation_declaration(ann_root, simple, &ann_text) else {
+                continue;
+            };
+            let ann_scope = self.build_scope(&ann_path, ann_root, &ann_text, load);
+            let enclosing = vec![simple.to_owned()];
+            let mut mapping = match read_mapping(
+                decl,
+                &ann_text,
+                &ann_scope,
+                &enclosing,
+                ann_root,
+                &mut Vec::new(),
+            ) {
+                Ok(mapping) => mapping,
+                Err(_) => continue,
+            };
+            let mut has_error = false;
+            self.apply_external_mapping(
+                decl,
+                &ann_text,
+                &ann_scope,
+                &enclosing,
+                &mut mapping,
+                &mut has_error,
+                load,
+            );
+            if !has_error && mapping.present {
+                let meta = CachedMetaAnnotation {
+                    paths: mapping.paths,
+                    methods: mapping.methods,
+                    aliases: alias_for_map(decl, &ann_text),
+                };
+                self.meta_ann_cache
+                    .insert(simple.to_owned(), Some(meta.clone()));
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_external_mapping(
+        &mut self,
+        node: Node,
+        source: &str,
+        scope: &Scope,
+        enclosing: &[String],
+        mapping: &mut Mapping,
+        has_error: &mut bool,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) {
+        for annotation in annotations(node) {
+            let simple = annotation_name(annotation, source);
+            if spring::mapping_spec(&simple).is_some()
+                || scope.has_local_annotation(&simple)
+                || is_non_mapping_annotation(&simple)
+            {
+                continue;
+            }
+            let Some(meta) = self.resolve_meta_annotation(&simple, load) else {
+                continue;
+            };
+            match annotation_arguments(annotation, source, scope, enclosing, &meta.aliases) {
+                Err(_) => *has_error = true,
+                Ok((use_paths, use_methods)) => {
+                    mapping.present = true;
+                    if use_paths.is_empty() {
+                        mapping.paths.extend(meta.paths);
+                    } else {
+                        mapping.paths.extend(use_paths);
+                    }
+                    if mapping.methods.is_empty() {
+                        if use_methods.is_empty() {
+                            mapping.methods.extend(meta.methods);
+                        } else {
+                            mapping.methods.extend(use_methods);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_light_types<'n>(
+        &mut self,
+        file_root: Node<'n>,
+        node: Node<'n>,
+        source: &str,
+        scope: &Scope,
+        path: &str,
+        package: &str,
+        stack: &mut Vec<String>,
+        out: &mut Vec<LightType>,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) {
+        if super::parse::TYPE_KINDS.contains(&node.kind()) {
+            if let Some(ty) =
+                self.extract_light_type(node, file_root, source, scope, path, package, stack, load)
+            {
+                let name = ty.name.clone();
+                out.push(ty);
+                stack.push(name);
+                if let Some(body) = body_of(node) {
+                    for (_, child) in children(body) {
+                        self.collect_light_types(
+                            file_root, child, source, scope, path, package, stack, out, load,
+                        );
+                    }
+                }
+                stack.pop();
+            }
+            return;
+        }
+        for (_, child) in children(node) {
+            self.collect_light_types(
+                file_root, child, source, scope, path, package, stack, out, load,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_light_type<'n>(
+        &mut self,
+        node: Node<'n>,
+        file_root: Node<'n>,
+        source: &str,
+        scope: &Scope,
+        path: &str,
+        package: &str,
+        stack: &[String],
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) -> Option<LightType> {
+        let name = node_text(node.child_by_field_name("name")?, source).to_owned();
+        let kind = match node.kind() {
+            "interface_declaration" => Kind::Interface,
+            "enum_declaration" => Kind::Enum,
+            "record_declaration" => Kind::Record,
+            "annotation_type_declaration" => Kind::Annotation,
+            _ => Kind::Class,
+        };
+        if kind == Kind::Annotation {
+            return Some(LightType {
+                package: package.to_owned(),
+                name,
+                kind,
+                superclass: None,
+                interfaces: Vec::new(),
+                class_paths: Vec::new(),
+                class_methods: Vec::new(),
+                class_mapping: false,
+                class_error: false,
+                outbound: false,
+                methods: Vec::new(),
+            });
+        }
+        let mut enclosing: Vec<String> = stack.iter().rev().cloned().collect();
+        enclosing.insert(0, name.clone());
+        let (mut mapping, mut class_error) =
+            match read_mapping(node, source, scope, &enclosing, file_root, &mut Vec::new()) {
+                Ok(mapping) => (mapping, false),
+                Err(_) => (empty_mapping(), true),
+            };
+        self.apply_external_mapping(
+            node,
+            source,
+            scope,
+            &enclosing,
+            &mut mapping,
+            &mut class_error,
+            load,
+        );
+        let mut class_paths = mapping.paths;
+        let class_methods = mapping.methods;
+        let mut class_mapping = mapping.present;
+        let mut outbound = false;
+        for annotation in annotations(node) {
+            if annotation_name(annotation, source) != "FeignClient" {
+                continue;
+            }
+            outbound = true;
+            match feign_path(&annotation, source, scope, &enclosing) {
+                Ok(Some(feign_prefix)) if class_paths.is_empty() => {
+                    class_paths.push(feign_prefix);
+                    class_mapping = true;
+                }
+                Ok(_) => {}
+                Err(_) => class_error = true,
+            }
+        }
+        let superclass = superclass_of(node, source).map(|ty| ty.simple().to_owned());
+        let interfaces = implemented(node, source)
+            .into_iter()
+            .map(|ty| ty.simple().to_owned())
+            .collect();
+        let mut methods = Vec::new();
+        if let Some(body) = body_of(node) {
+            for (_, child) in children(body) {
+                if child.kind() == "method_declaration"
+                    && let Some(method) = self.extract_light_method(
+                        child, source, scope, &enclosing, file_root, path, load,
+                    )
+                {
+                    methods.push(method);
+                }
+            }
+        }
+        Some(LightType {
+            package: package.to_owned(),
+            name,
+            kind,
+            superclass,
+            interfaces,
+            class_paths,
+            class_methods,
+            class_mapping,
+            class_error,
+            outbound,
+            methods,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_light_method(
+        &mut self,
+        node: Node,
+        source: &str,
+        scope: &Scope,
+        enclosing: &[String],
+        root: Node,
+        path: &str,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) -> Option<LightMethod> {
+        let name = node_text(node.child_by_field_name("name")?, source).to_owned();
+        let (mut mapping, mut has_error) =
+            match read_mapping(node, source, scope, enclosing, root, &mut Vec::new()) {
+                Ok(mapping) => (mapping, false),
+                Err(_) => (empty_mapping(), true),
+            };
+        self.apply_external_mapping(
+            node,
+            source,
+            scope,
+            enclosing,
+            &mut mapping,
+            &mut has_error,
+            load,
+        );
+        let api_ignore = has_api_ignore_tag(&raw_doc(node, source));
+        let (start_line, start_column) = node_start_position(source, node);
+        let param_sig = light_param_sig(node, source);
+        Some(LightMethod {
+            name,
+            param_sig,
+            mapping,
+            has_error,
+            api_ignore,
+            owner_path: path.to_owned(),
+            start_line,
+            start_column,
+        })
+    }
+
+    fn load_light_parents(
+        &mut self,
+        all_types: &mut Vec<LightType>,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) {
+        let mut attempted = BTreeSet::new();
+        for _ in 0..8 {
+            let mut pending = Vec::new();
+            for ty in all_types.iter() {
+                if let Some(super_name) = &ty.superclass
+                    && !is_builtin(super_name)
+                    && !all_types
+                        .iter()
+                        .any(|existing| existing.name == *super_name)
+                    && !attempted.contains(super_name)
+                    && !pending.contains(super_name)
+                {
+                    pending.push(super_name.clone());
+                }
+                for iface in &ty.interfaces {
+                    if !is_builtin(iface)
+                        && !all_types.iter().any(|existing| existing.name == *iface)
+                        && !attempted.contains(iface)
+                        && !pending.contains(iface)
+                    {
+                        pending.push(iface.clone());
+                    }
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let before = all_types.len();
+            for name in pending {
+                attempted.insert(name.clone());
+                all_types.extend(self.load_parent_types(&name, load));
+            }
+            if all_types.len() == before {
+                break;
+            }
+        }
+    }
+
+    fn load_parent_types(
+        &mut self,
+        simple: &str,
+        load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
+    ) -> Vec<LightType> {
+        if simple.is_empty() || is_builtin(simple) {
+            return Vec::new();
+        }
+        if let Some(cached) = self.parent_type_cache.get(simple) {
+            return cached.clone();
+        }
+        // Pre-insert empty Vec to guard against cyclic inheritance.
+        self.parent_type_cache.insert(simple.to_owned(), Vec::new());
+        let files = self.load_cached(simple, load);
+        let mut parsed = Vec::new();
+        for (parent_path, parent_text) in files {
+            let Ok(tree) = self.parse(&parent_text) else {
+                continue;
+            };
+            let parent_root = tree.root_node();
+            let scope = self.build_scope(&parent_path, parent_root, &parent_text, load);
+            let package = package_of(parent_root, &parent_text);
+            let mut stack = Vec::new();
+            self.collect_light_types(
+                parent_root,
+                parent_root,
+                &parent_text,
+                &scope,
+                &parent_path,
+                &package,
+                &mut stack,
+                &mut parsed,
+                load,
+            );
+        }
+        self.parent_type_cache
+            .insert(simple.to_owned(), parsed.clone());
+        parsed
+    }
+}
+
+fn empty_mapping() -> Mapping {
+    Mapping {
+        present: false,
+        paths: Vec::new(),
+        methods: Vec::new(),
+        ignored_siblings: Vec::new(),
+        params: Vec::new(),
+        headers: Vec::new(),
+        name: None,
+        versions: Vec::new(),
+        consumes: Vec::new(),
+        produces: Vec::new(),
+    }
+}
+
+fn has_api_ignore_tag(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let body = raw.trim().trim_start_matches("/**").trim_end_matches("*/");
+    body.lines().any(|line| {
+        let line = line.trim().trim_start_matches('*').trim();
+        line.strip_prefix("@api.ignore")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
+}
+
+fn node_start_position(source: &str, node: Node) -> (u32, u32) {
+    let start_byte = node.start_byte();
+    let point = node.start_position();
+    if let Some(line_start) = start_byte.checked_sub(point.column)
+        && source.is_char_boundary(line_start)
+        && source.is_char_boundary(start_byte)
+    {
+        let character = source[line_start..start_byte]
+            .chars()
+            .map(|ch| ch.len_utf16() as u32)
+            .sum();
+        return (point.row as u32, character);
+    }
+    let pos = position(source, start_byte);
+    (pos.line, pos.character)
+}
+
+fn light_param_sig(node: Node, source: &str) -> Vec<String> {
+    let Some(list) = node.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut sig = Vec::new();
+    for (_, child) in children(list) {
+        if child.kind() != "formal_parameter" && child.kind() != "spread_parameter" {
+            continue;
+        }
+        let mut ty = if child.kind() == "spread_parameter" {
+            let Some(raw) = children(child)
+                .into_iter()
+                .map(|(_, item)| item)
+                .find(|item| !matches!(item.kind(), "modifiers" | "identifier"))
+            else {
+                continue;
+            };
+            let mut ty = read_ty(raw, source);
+            if let Ty::Named { array, .. } = &mut ty {
+                *array = true;
+            }
+            ty
+        } else {
+            let Some(ty_node) = child.child_by_field_name("type") else {
+                continue;
+            };
+            read_ty(ty_node, source)
+        };
+        if child.child_by_field_name("dimensions").is_some()
+            && let Ty::Named { array, .. } = &mut ty
+        {
+            *array = true;
+        }
+        sig.push(ty_key(&ty));
+    }
+    sig
+}
+
+fn same_light_signature(left: &LightMethod, right: &LightMethod) -> bool {
+    left.name == right.name && left.param_sig == right.param_sig
+}
+
+fn find_light_type(types: &[LightType], simple: &str) -> Option<usize> {
+    let mut hits: Vec<usize> = types
+        .iter()
+        .enumerate()
+        .filter(|(_, ty)| ty.name == simple)
+        .map(|(index, _)| index)
+        .collect();
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_by_key(|index| types[*index].package.len());
+    Some(hits[0])
+}
+
+fn light_mapping_owner(
+    types: &[LightType],
+    index: usize,
+    seen: &mut BTreeSet<String>,
+) -> Option<usize> {
+    if let Some(super_name) = &types[index].superclass
+        && let Some(owner) = light_owner_named(types, super_name, seen)
+    {
+        return Some(owner);
+    }
+    for iface in &types[index].interfaces {
+        if let Some(owner) = light_owner_named(types, iface, seen) {
+            return Some(owner);
+        }
+    }
+    None
+}
+
+fn light_owner_named(
+    types: &[LightType],
+    name: &str,
+    seen: &mut BTreeSet<String>,
+) -> Option<usize> {
+    if !seen.insert(name.to_owned()) {
+        return None;
+    }
+    let index = find_light_type(types, name)?;
+    if types[index].class_mapping {
+        return Some(index);
+    }
+    light_mapping_owner(types, index, seen)
+}
+
+fn collect_light_ancestors(
+    types: &[LightType],
+    index: usize,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<usize>,
+) {
+    let mut parents = Vec::new();
+    if let Some(super_name) = &types[index].superclass {
+        parents.push(super_name.clone());
+    }
+    for iface in &types[index].interfaces {
+        parents.push(iface.clone());
+    }
+    for name in parents {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(parent) = find_light_type(types, &name) else {
+            continue;
+        };
+        out.push(parent);
+        collect_light_ancestors(types, parent, seen, out);
+    }
+}
+
+fn inherit_light_members(types: &mut [LightType], local_count: usize) {
+    let mut class_updates = vec![None; local_count];
+    let mut method_updates: Vec<Vec<LightMethod>> = vec![Vec::new(); local_count];
+    let mut mapping_overlays: Vec<Vec<(String, Vec<String>, Mapping)>> =
+        vec![Vec::new(); local_count];
+    for index in 0..local_count {
+        if types[index].kind == Kind::Annotation {
+            continue;
+        }
+        if !types[index].class_mapping
+            && !types[index].class_error
+            && let Some(owner) = light_mapping_owner(types, index, &mut BTreeSet::new())
+        {
+            class_updates[index] = Some((
+                types[owner].class_paths.clone(),
+                types[owner].class_methods.clone(),
+            ));
+        }
+        let mut ancestors = Vec::new();
+        collect_light_ancestors(types, index, &mut BTreeSet::new(), &mut ancestors);
+        for ancestor in ancestors {
+            for method in &types[ancestor].methods {
+                if !method.mapping.present {
+                    continue;
+                }
+                if let Some(existing) = types[index]
+                    .methods
+                    .iter()
+                    .find(|item| same_light_signature(item, method))
+                {
+                    if !existing.mapping.present
+                        && !mapping_overlays[index]
+                            .iter()
+                            .any(|(name, sig, _)| name == &method.name && sig == &method.param_sig)
+                    {
+                        mapping_overlays[index].push((
+                            method.name.clone(),
+                            method.param_sig.clone(),
+                            method.mapping.clone(),
+                        ));
+                    }
+                    continue;
+                }
+                if method_updates[index]
+                    .iter()
+                    .any(|item| same_light_signature(item, method))
+                {
+                    continue;
+                }
+                method_updates[index].push(method.clone());
+            }
+        }
+    }
+    for (index, update) in class_updates.into_iter().enumerate() {
+        if let Some((paths, methods)) = update {
+            types[index].class_paths = paths;
+            types[index].class_methods = methods;
+            types[index].class_mapping = true;
+        }
+        for (name, sig, mapping) in mapping_overlays[index].drain(..) {
+            if let Some(method) = types[index].methods.iter_mut().find(|method| {
+                method.name == name && method.param_sig == sig && !method.mapping.present
+            }) {
+                method.mapping = mapping;
+            }
+        }
+        types[index].methods.append(&mut method_updates[index]);
+    }
+}
+
+/// Well-known standard Java / Spring / Lombok / Swagger / validation annotations
+/// that are never composed Spring MVC mapping annotations.
+fn is_non_mapping_annotation(simple: &str) -> bool {
+    matches!(
+        simple,
+        "Override"
+            | "Deprecated"
+            | "SuppressWarnings"
+            | "SafeVarargs"
+            | "FunctionalInterface"
+            | "Documented"
+            | "Retention"
+            | "Target"
+            | "Inherited"
+            | "Repeatable"
+            | "Transactional"
+            | "Async"
+            | "Scheduled"
+            | "Cacheable"
+            | "CacheEvict"
+            | "CachePut"
+            | "Caching"
+            | "EventListener"
+            | "Order"
+            | "Primary"
+            | "Lazy"
+            | "Scope"
+            | "Bean"
+            | "Component"
+            | "Service"
+            | "Repository"
+            | "Configuration"
+            | "Controller"
+            | "RestController"
+            | "ResponseBody"
+            | "ResponseStatus"
+            | "CrossOrigin"
+            | "Autowired"
+            | "Resource"
+            | "Inject"
+            | "Qualifier"
+            | "Value"
+            | "Validated"
+            | "Valid"
+            | "ExceptionHandler"
+            | "InitBinder"
+            | "ModelAttribute"
+            | "ControllerAdvice"
+            | "RestControllerAdvice"
+            | "FeignClient"
+            | "Profile"
+            | "Conditional"
+            | "PreAuthorize"
+            | "PostAuthorize"
+            | "Secured"
+            | "RolesAllowed"
+            | "Slf4j"
+            | "Log"
+            | "Log4j"
+            | "Log4j2"
+            | "Data"
+            | "Getter"
+            | "Setter"
+            | "Builder"
+            | "NoArgsConstructor"
+            | "AllArgsConstructor"
+            | "RequiredArgsConstructor"
+            | "ToString"
+            | "EqualsAndHashCode"
+            | "Api"
+            | "ApiOperation"
+            | "ApiParam"
+            | "ApiImplicitParam"
+            | "ApiImplicitParams"
+            | "ApiResponse"
+            | "ApiResponses"
+            | "ApiModel"
+            | "ApiModelProperty"
+            | "ApiIgnore"
+            | "Tag"
+            | "Operation"
+            | "Parameter"
+            | "Parameters"
+            | "Schema"
+            | "Hidden"
+            | "JsonIgnore"
+            | "JsonProperty"
+            | "JsonFormat"
+            | "Nullable"
+            | "NonNull"
+            | "NotNull"
+            | "NotBlank"
+            | "NotEmpty"
+    )
 }
 
 #[cfg(test)]
@@ -4774,7 +5931,11 @@ class PageController {
 ",
             (5, 11),
         );
-        assert!(view.operations[0].response.is_none(), "{:?}", view.operations[0]);
+        assert!(
+            view.operations[0].response.is_none(),
+            "{:?}",
+            view.operations[0]
+        );
         assert!(
             view.warnings
                 .iter()
@@ -4929,10 +6090,7 @@ class ItemsController implements ItemApi {
 ",
             (8, 6),
         );
-        assert_eq!(
-            api.operations[0].urls,
-            vec!["GET /iface/items".to_owned()]
-        );
+        assert_eq!(api.operations[0].urls, vec!["GET /iface/items".to_owned()]);
     }
 
     #[test]
@@ -5022,7 +6180,10 @@ class C {
             &mut |_| Vec::new(),
         )
         .unwrap();
-        assert_eq!(resolved.operations[0].paths, vec!["/api/v1/users".to_owned()]);
+        assert_eq!(
+            resolved.operations[0].paths,
+            vec!["/api/v1/users".to_owned()]
+        );
         assert!(
             !resolved
                 .warnings

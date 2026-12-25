@@ -45,3 +45,5 @@ TypeScript 里，JSON 数字默认仍是 `number`，并提示超过 2^53 的精�
 ## 服务器
 
 `server`、`contextPath` 和控制器路径拼接时不会重复斜杠，也不会重复 context-path。路径参数保持 `{id}`，不猜测实参。
+
+`placeholders`（别名 `properties`）用于替换映射路径中的 `${name}` / `${name:default}` 占位符。`constants` 用于在源码常量与已导入的内置第三方常量均未命中时提供路径常量兜底映射（`Owner.FIELD` 或全限定名匹配限定常量引用，裸字段名 `FIELD` 仅匹配未限定常量引用）。

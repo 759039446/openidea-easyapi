@@ -7,7 +7,7 @@ mod cursor;
 mod doc;
 mod parse;
 
-pub use doc::analyze;
+pub use doc::{EndpointScanner, analyze};
 
 use crate::spring;
 

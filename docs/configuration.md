@@ -120,6 +120,8 @@ contextPath: /shop
 group: Users
 placeholders:
   api.prefix: /api/v1
+constants:
+  ApiPaths.PREFIX: /v1
 headers:
   - name: X-Tenant
     value: demo
@@ -134,3 +136,5 @@ yapi:
 `server` and `contextPath` are joined with the controller path without duplicating slashes. Path parameters stay as `{id}`.
 
 `placeholders` (alias `properties`) substitutes Spring `${name}` and `${name:default}` in mapping paths. Unknown keys without a default stay in the path and produce a warning.
+
+`constants` supplies fallback values for path constants (keyed by `Owner.FIELD`, fully qualified `pkg.Owner.FIELD`, or bare `FIELD` for unqualified constant references) when neither project source nor imported built-in constants define them.

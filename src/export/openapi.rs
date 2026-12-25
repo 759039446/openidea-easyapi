@@ -176,10 +176,7 @@ fn operation_value(api: &ApiFile, operation: &Operation, operation_id: &str) -> 
         value.insert("parameters".into(), Value::Array(parameters));
     }
     if !operation.api_versions.is_empty() {
-        value.insert(
-            "x-api-version".into(),
-            json!(operation.api_versions),
-        );
+        value.insert("x-api-version".into(), json!(operation.api_versions));
     }
     if let Some(cors) = &operation.cors {
         let mut cors_value = Map::new();
@@ -495,10 +492,7 @@ fn yaml_key(key: &str) -> String {
     {
         key.to_owned()
     } else {
-        format!(
-            "\"{}\"",
-            key.replace('\\', "\\\\").replace('"', "\\\"")
-        )
+        format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
     }
 }
 

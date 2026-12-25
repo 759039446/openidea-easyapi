@@ -67,7 +67,12 @@ pub fn upload_apifox_with(
         message.push(' ');
         message.push_str(&counters);
     }
-    remember_link(api, &response.text(), &body.to_string(), &["https://app.apifox.com"]);
+    remember_link(
+        api,
+        &response.text(),
+        &body.to_string(),
+        &["https://app.apifox.com"],
+    );
     Ok(message)
 }
 
