@@ -1801,10 +1801,11 @@ fn operation_of(
 }
 
 fn module_of(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
     for marker in ["/src/main/java/", "/src/test/java/", "/src/main/kotlin/"] {
-        if let Some(index) = path.find(marker) {
-            let prefix = &path[..index];
-            return prefix.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
+        if let Some(index) = normalized.find(marker) {
+            let prefix = &normalized[..index];
+            return prefix.rsplit('/').next().unwrap_or("").to_owned();
         }
     }
     String::new()

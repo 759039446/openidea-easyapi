@@ -550,6 +550,14 @@ fn upload(ctx: &Invocation, apifox: bool) -> Result<Option<String>, Error> {
     // dropped contextPath from OpenAPI servers.url on non-profile uploads.
     let message = if apifox {
         upload_apifox(&api, &config.apifox_project_id, &config.apifox_overwrite)?
+    } else if config.has_yapi_tokens() {
+        upload_yapi_batches(
+            &api,
+            &config.yapi_server,
+            &config.yapi_merge,
+            "yapi-token",
+            &config,
+        )?
     } else {
         upload_yapi(&api, &config.yapi_server, &config.yapi_merge)?
     };
@@ -777,12 +785,42 @@ pub(crate) fn load_config(ctx: &Invocation) -> Config {
     let mut config = Config::default();
     if let Some(project) = ctx.project()
         && let Ok(root) = project.root()
-        && let Ok(text) = project.read_file(&format!("{root}/.easy-api.yaml"))
     {
-        match config::parse_yaml(&text) {
-            Ok(parsed) => config = parsed,
-            Err(error) => {
-                config.load_error = format!(".easy-api.yaml was not applied: {error}");
+        let primary = format!("{root}/.easy-api.yaml");
+        let fallbacks = [
+            (".easy.api.yml", format!("{root}/.easy.api.yml")),
+            (".easy.api.yaml", format!("{root}/.easy.api.yaml")),
+        ];
+        if let Ok(text) = project.read_file(&primary) {
+            match config::parse_yaml(&text) {
+                Ok(parsed) => config = parsed,
+                Err(error) => {
+                    config.load_error = format!(".easy-api.yaml was not applied: {error}");
+                }
+            }
+            if config.load_error.is_empty()
+                && (!config.yapi_server_set || !config.has_yapi_tokens())
+            {
+                for (_, path) in &fallbacks {
+                    if let Ok(extra_text) = project.read_file(path)
+                        && let Ok(extra) = config::parse_yaml(&extra_text)
+                    {
+                        merge_missing_yapi(&mut config, extra);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (label, path) in &fallbacks {
+                if let Ok(text) = project.read_file(path) {
+                    match config::parse_yaml(&text) {
+                        Ok(parsed) => config = parsed,
+                        Err(error) => {
+                            config.load_error = format!("{label} was not applied: {error}");
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
@@ -833,6 +871,65 @@ fn note_config(config: &mut Config, message: &str) {
     if config.load_error.is_empty() {
         config.load_error = message.to_owned();
     }
+}
+
+fn merge_missing_yapi(config: &mut Config, extra: Config) {
+    if !config.yapi_server_set && extra.yapi_server_set {
+        config.yapi_server = extra.yapi_server;
+        config.yapi_server_set = true;
+    }
+    if !config.has_yapi_tokens() {
+        if !extra.yapi_token.is_empty() {
+            config.yapi_token = extra.yapi_token;
+        }
+        if !extra.yapi_tokens.is_empty() {
+            config.yapi_tokens = extra.yapi_tokens;
+        }
+    }
+}
+
+fn upload_yapi_batches(
+    api: &ApiFile,
+    server: &str,
+    merge: &str,
+    secret_name: &str,
+    config: &Config,
+) -> Result<String, Error> {
+    if !config.has_yapi_tokens() {
+        return crate::integrations::upload_yapi_with(api, server, merge, secret_name);
+    }
+    let mut groups: Vec<(Option<String>, Vec<Operation>)> = Vec::new();
+    for operation in &api.operations {
+        let token = config
+            .resolve_yapi_token(&operation.module_name)
+            .map(str::to_owned);
+        if let Some((_, bucket)) = groups.iter_mut().find(|(key, _)| key == &token) {
+            bucket.push(operation.clone());
+        } else {
+            groups.push((token, vec![operation.clone()]));
+        }
+    }
+    let mut messages = Vec::new();
+    for (token, operations) in groups {
+        let mut batch = api.clone();
+        batch.operations = operations;
+        let message = crate::integrations::upload_yapi_with_token(
+            &batch,
+            server,
+            merge,
+            secret_name,
+            token.as_deref(),
+        )?;
+        if message.is_empty() {
+            if messages.is_empty() {
+                return Ok(String::new());
+            }
+            messages.push("Remaining YApi upload batch(es) were cancelled.".into());
+            break;
+        }
+        messages.push(message);
+    }
+    Ok(messages.join("\n\n"))
 }
 
 fn load_types(ctx: &Invocation, simple: &str) -> Vec<(String, String)> {
@@ -1219,7 +1316,11 @@ fn upload_grouped(
             } else {
                 profile.server.as_str()
             };
-            crate::integrations::upload_yapi_with(&batch, server, &profile.strategy, secret)?
+            if !profile.token_ref.is_empty() {
+                crate::integrations::upload_yapi_with(&batch, server, &profile.strategy, secret)?
+            } else {
+                upload_yapi_batches(&batch, server, &profile.strategy, secret, config)?
+            }
         };
         if message.is_empty() {
             return Ok(None);
@@ -1821,6 +1922,263 @@ class UserController {
             load_config(&host.invocation()).server,
             "http://from-setting"
         );
+    }
+
+    #[test]
+    fn load_config_reads_easy_api_yml_and_merges_missing_yapi_fields() {
+        // Fallback to .easy.api.yml when .easy-api.yaml does not exist.
+        let host = MockHost::install();
+        host.open_editor("/project/A.java", "java", "class A {}", &[(0, 0, 0, 0)]);
+        host.add_file(
+            "/project/.easy.api.yml",
+            r#"
+yapi:
+    server: https://yapi.example.com
+    token:
+        micro-services.aftersales-service.main: tok-aftersales
+"#,
+        );
+        let cfg = load_config(&host.invocation());
+        assert_eq!(cfg.yapi_server, "https://yapi.example.com");
+        assert!(cfg.yapi_server_set);
+        assert_eq!(
+            cfg.resolve_yapi_token("aftersales-service"),
+            Some("tok-aftersales")
+        );
+
+        // Coexistence: .easy-api.yaml takes precedence, .easy.api.yml fills missing yapi tokens/server.
+        let host = MockHost::install();
+        host.open_editor("/project/A.java", "java", "class A {}", &[(0, 0, 0, 0)]);
+        host.add_file(
+            "/project/.easy-api.yaml",
+            "server: http://localhost:9000\nyapi:\n  server: https://primary-yapi.example.com\n",
+        );
+        host.add_file(
+            "/project/.easy.api.yml",
+            r#"
+yapi:
+    server: https://fallback-yapi.example.com
+    token:
+        micro-services.order-service.main: tok-order
+"#,
+        );
+        let cfg = load_config(&host.invocation());
+        assert_eq!(cfg.server, "http://localhost:9000");
+        assert_eq!(cfg.yapi_server, "https://primary-yapi.example.com");
+        assert_eq!(cfg.resolve_yapi_token("order-service"), Some("tok-order"));
+
+        // Broken .easy-api.yaml must not merge .easy.api.yml.
+        let host = MockHost::install();
+        host.open_editor("/project/A.java", "java", "class A {}", &[(0, 0, 0, 0)]);
+        host.add_file(
+            "/project/.easy-api.yaml",
+            "apifox:\n  projectId: \"42/../9\"\n",
+        );
+        host.add_file(
+            "/project/.easy.api.yml",
+            "yapi:\n    server: https://fallback-yapi.example.com\n    token: should-not-load\n",
+        );
+        let cfg = load_config(&host.invocation());
+        assert!(!cfg.load_error.is_empty());
+        assert!(cfg.yapi_server.is_empty());
+        assert!(!cfg.has_yapi_tokens());
+    }
+
+    #[test]
+    fn upload_yapi_uses_module_tokens_from_easy_api_yml_without_prompt_or_leak() {
+        let aftersales_src = r#"
+package com.example.aftersales;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class AftersalesController {
+    @GetMapping("/aftersales/list")
+    String list() { return "ok"; }
+}
+"#;
+        let order_src = r#"
+package com.example.order;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class OrderController {
+    @GetMapping("/orders/list")
+    String list() { return "ok"; }
+}
+"#;
+        let unknown_src = r#"
+package com.example.other;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class OtherController {
+    @GetMapping("/other/list")
+    String list() { return "ok"; }
+}
+"#;
+        let easy_api_yml = r#"
+yapi:
+    server: http://localhost:3000
+    token:
+        micro-services.aftersales-service.main: secret-aftersales-tok
+        micro-services.order-service.main: secret-order-tok
+"#;
+
+        // 1. Single module: auto-matched token, no input prompt, no token leakage.
+        let host = MockHost::install().with_capabilities(&[
+            "editor.read",
+            "project.read",
+            "secrets",
+            "net:localhost",
+        ]);
+        host.add_file("/project/.easy.api.yml", easy_api_yml);
+        host.open_editor(
+            "/project/aftersales-service/src/main/java/com/example/aftersales/AftersalesController.java",
+            "java",
+            aftersales_src,
+            &[(5, 8, 5, 8)],
+        );
+        // Only the upload confirmation prompt is answered; NO token input prompt is queued!
+        host.answer_next_prompt(Some(&["ok"]));
+        host.on_fetch(|_request| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"errcode\":0,\"errmsg\":\"ok\"}".to_vec(),
+            })
+        });
+        let message = run("upload-yapi", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(message.contains("YApi"), "{message}");
+        assert!(!message.contains("secret-aftersales-tok"), "{message}");
+        for note in host.notifications() {
+            assert!(
+                !note.body.contains("secret-aftersales-tok"),
+                "{}",
+                note.body
+            );
+        }
+        let sent = host.requests();
+        assert_eq!(sent.len(), 1);
+        let body = String::from_utf8(sent[0].body.clone().unwrap()).unwrap();
+        assert!(body.contains("token=secret-aftersales-tok"), "{body}");
+        assert!(body.contains("%2Faftersales%2Flist"), "{body}");
+
+        // 2. Multi-module batch: each module uploads with its own token.
+        let host = MockHost::install().with_capabilities(&[
+            "editor.read",
+            "project.read",
+            "secrets",
+            "net:localhost",
+        ]);
+        host.add_file("/project/.easy.api.yml", easy_api_yml);
+        let p_aftersales = "/project/aftersales-service/src/main/java/com/example/aftersales/AftersalesController.java";
+        let p_order = "/project/order-service/src/main/java/com/example/order/OrderController.java";
+        host.add_file(p_aftersales, aftersales_src);
+        host.add_file(p_order, order_src);
+        host.select_paths(&[p_aftersales, p_order]);
+        // Pick both APIs + confirm; NO token input prompts queued.
+        host.answer_next_prompt(Some(&["0", "1"]));
+        host.answer_next_prompt(Some(&["ok"]));
+        host.on_fetch(|_request| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"errcode\":0,\"errmsg\":\"ok\"}".to_vec(),
+            })
+        });
+        let message = run("upload-yapi", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(!message.contains("secret-aftersales-tok"), "{message}");
+        assert!(!message.contains("secret-order-tok"), "{message}");
+        for note in host.notifications() {
+            assert!(
+                !note.body.contains("secret-aftersales-tok"),
+                "{}",
+                note.body
+            );
+            assert!(!note.body.contains("secret-order-tok"), "{}", note.body);
+        }
+        let sent = host.requests();
+        assert_eq!(sent.len(), 2, "expected 2 module batches");
+        let first_body = String::from_utf8(sent[0].body.clone().unwrap()).unwrap();
+        let second_body = String::from_utf8(sent[1].body.clone().unwrap()).unwrap();
+        assert!(
+            first_body.contains("token=secret-aftersales-tok"),
+            "{first_body}"
+        );
+        assert!(first_body.contains("%2Faftersales%2Flist"), "{first_body}");
+        assert!(
+            second_body.contains("token=secret-order-tok"),
+            "{second_body}"
+        );
+        assert!(second_body.contains("%2Forders%2Flist"), "{second_body}");
+
+        // 3. Unmatched module: falls back to prompting the user for the token.
+        let host = MockHost::install().with_capabilities(&[
+            "editor.read",
+            "project.read",
+            "secrets",
+            "net:localhost",
+        ]);
+        host.declare_secret("yapi-token");
+        host.add_file("/project/.easy.api.yml", easy_api_yml);
+        host.open_editor(
+            "/project/unknown-service/src/main/java/com/example/other/OtherController.java",
+            "java",
+            unknown_src,
+            &[(5, 8, 5, 8)],
+        );
+        host.answer_next_prompt(Some(&["ok"]));
+        host.answer_next_prompt(Some(&["manual-prompt-tok"]));
+        host.on_fetch(|_request| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"errcode\":0,\"errmsg\":\"ok\"}".to_vec(),
+            })
+        });
+        let message = run("upload-yapi", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(!message.contains("manual-prompt-tok"), "{message}");
+        let sent = host.requests();
+        assert_eq!(sent.len(), 1);
+        let body = String::from_utf8(sent[0].body.clone().unwrap()).unwrap();
+        assert!(body.contains("token=manual-prompt-tok"), "{body}");
+
+        // 4. Partial cancel: first matched batch succeeds, second unmatched batch is cancelled;
+        //    keep the first batch's result and note the cancellation.
+        let host = MockHost::install().with_capabilities(&[
+            "editor.read",
+            "project.read",
+            "secrets",
+            "net:localhost",
+        ]);
+        host.declare_secret("yapi-token");
+        host.add_file("/project/.easy.api.yml", easy_api_yml);
+        let p_aftersales = "/project/aftersales-service/src/main/java/com/example/aftersales/AftersalesController.java";
+        let p_unknown =
+            "/project/unknown-service/src/main/java/com/example/other/OtherController.java";
+        host.add_file(p_aftersales, aftersales_src);
+        host.add_file(p_unknown, unknown_src);
+        host.select_paths(&[p_aftersales, p_unknown]);
+        host.answer_next_prompt(Some(&["0", "1"]));
+        host.answer_next_prompt(Some(&["ok"]));
+        // Cancel the token prompt for the unmatched batch.
+        host.answer_next_prompt(None);
+        host.on_fetch(|_request| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"errcode\":0,\"errmsg\":\"ok\"}".to_vec(),
+            })
+        });
+        let message = run("upload-yapi", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(message.contains("Uploaded to YApi (200)."), "{message}");
+        assert!(message.contains("cancelled"), "{message}");
+        assert!(!message.contains("secret-aftersales-tok"), "{message}");
     }
 
     fn strip_caret(raw: &str, path: &std::path::Path) -> (String, u32, u32) {

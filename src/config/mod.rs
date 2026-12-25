@@ -4,9 +4,10 @@
 //! OpenIDEA's secret store (`apifox-token`, `yapi-token`).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Rules applied while parsing. Missing keys keep the defaults.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub title: String,
     pub version: String,
@@ -25,6 +26,10 @@ pub struct Config {
     pub apifox_overwrite: String,
     pub yapi_server: String,
     pub yapi_merge: String,
+    /// Scalar `yapi.token` from `.easy-api.yaml` / `.easy.api.yml`.
+    pub yapi_token: String,
+    /// Per-module `yapi.token` mapping from `.easy.api.yml`.
+    pub yapi_tokens: BTreeMap<String, String>,
     /// The key was present. An explicit default is not the same as a missing key.
     pub server_set: bool,
     pub title_set: bool,
@@ -57,6 +62,67 @@ pub struct Config {
     pub typescript_mappings: BTreeMap<String, String>,
     /// Set when `.easy-api.yaml` exists but was not applied. Empty when there is no file or it parsed.
     pub load_error: String,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let yapi_token = if self.yapi_token.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        let yapi_tokens: BTreeMap<&str, &str> = self
+            .yapi_tokens
+            .keys()
+            .map(|key| (key.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("Config")
+            .field("title", &self.title)
+            .field("version", &self.version)
+            .field("server", &self.server)
+            .field("group", &self.group)
+            .field("ignore_types", &self.ignore_types)
+            .field("ignore_fields", &self.ignore_fields)
+            .field("ignore_operations", &self.ignore_operations)
+            .field("type_mappings", &self.type_mappings)
+            .field("headers", &self.headers)
+            .field("auth_annotations", &self.auth_annotations)
+            .field("apifox_project_id", &self.apifox_project_id)
+            .field("apifox_overwrite", &self.apifox_overwrite)
+            .field("yapi_server", &self.yapi_server)
+            .field("yapi_merge", &self.yapi_merge)
+            .field("yapi_token", &yapi_token)
+            .field("yapi_tokens", &yapi_tokens)
+            .field("server_set", &self.server_set)
+            .field("title_set", &self.title_set)
+            .field("apifox_project_set", &self.apifox_project_set)
+            .field("yapi_server_set", &self.yapi_server_set)
+            .field("context_path", &self.context_path)
+            .field("placeholders", &self.placeholders)
+            .field("constants", &self.constants)
+            .field("default_profile", &self.default_profile)
+            .field("profiles", &self.profiles)
+            .field("ignore_paths", &self.ignore_paths)
+            .field("ignore_param_annotations", &self.ignore_param_annotations)
+            .field("example_fields", &self.example_fields)
+            .field("example_mode", &self.example_mode)
+            .field("example_collection", &self.example_collection)
+            .field("example_seed", &self.example_seed)
+            .field("example_depth", &self.example_depth)
+            .field("example_minimal", &self.example_minimal)
+            .field("wrappers", &self.wrappers)
+            .field("category_strategy", &self.category_strategy)
+            .field("category_strip", &self.category_strip)
+            .field("category_aliases", &self.category_aliases)
+            .field("import_strategy", &self.import_strategy)
+            .field("typescript_style", &self.typescript_style)
+            .field("typescript_comments", &self.typescript_comments)
+            .field("typescript_dependencies", &self.typescript_dependencies)
+            .field("typescript_enum", &self.typescript_enum)
+            .field("typescript_mappings", &self.typescript_mappings)
+            .field("load_error", &self.load_error)
+            .finish()
+    }
 }
 
 /// One export target. A project can upload student and admin APIs without editing tokens.
@@ -120,6 +186,8 @@ impl Default for Config {
             apifox_overwrite: "AUTO_MERGE".into(),
             yapi_server: String::new(),
             yapi_merge: "good".into(),
+            yapi_token: String::new(),
+            yapi_tokens: BTreeMap::new(),
             server_set: false,
             title_set: false,
             apifox_project_set: false,
@@ -188,6 +256,59 @@ impl Config {
             .iter()
             .any(|ignored| ignored == &id || ignored == method_name)
     }
+
+    pub fn has_yapi_tokens(&self) -> bool {
+        !self.yapi_token.is_empty() || !self.yapi_tokens.is_empty()
+    }
+
+    /// Resolve a configured YApi token for `module_name` without guessing
+    /// across ambiguous suffix matches.
+    pub fn resolve_yapi_token(&self, module_name: &str) -> Option<&str> {
+        let module = module_name.trim();
+        if !module.is_empty() && !self.yapi_tokens.is_empty() {
+            if let Some(token) = self.yapi_tokens.get(module)
+                && !token.is_empty()
+            {
+                return Some(token.as_str());
+            }
+            let main_key = format!("{module}.main");
+            if let Some(token) = self.yapi_tokens.get(&main_key)
+                && !token.is_empty()
+            {
+                return Some(token.as_str());
+            }
+            let main_suffix = format!(".{module}.main");
+            if let Some(token) = unique_suffix_token(&self.yapi_tokens, &main_suffix) {
+                return Some(token);
+            }
+            let module_suffix = format!(".{module}");
+            if let Some(token) = unique_suffix_token(&self.yapi_tokens, &module_suffix) {
+                return Some(token);
+            }
+        }
+        if !self.yapi_token.is_empty() {
+            return Some(self.yapi_token.as_str());
+        }
+        for fallback in ["default", "*"] {
+            if let Some(token) = self.yapi_tokens.get(fallback)
+                && !token.is_empty()
+            {
+                return Some(token.as_str());
+            }
+        }
+        None
+    }
+}
+
+fn unique_suffix_token<'a>(tokens: &'a BTreeMap<String, String>, suffix: &str) -> Option<&'a str> {
+    let mut hits = tokens
+        .iter()
+        .filter(|(key, value)| key.ends_with(suffix) && !value.is_empty());
+    let (_, first) = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some(first.as_str())
 }
 
 pub fn default_ignored_types() -> Vec<String> {
@@ -345,6 +466,30 @@ pub fn parse_yaml(text: &str) -> Result<Config, String> {
         if let Some(merge) = yapi.get("merge").and_then(Yaml::as_str) {
             check_yapi_merge(merge)?;
             config.yapi_merge = merge.to_owned();
+        }
+        if let Some(token) = yapi.get("token") {
+            match token {
+                Yaml::Scalar(text) => {
+                    let value = text.trim();
+                    if !value.is_empty() {
+                        config.yapi_token = value.to_owned();
+                    }
+                }
+                Yaml::Map(map) => {
+                    for (module, value) in map {
+                        let Some(value) = value.as_str() else {
+                            return Err(format!("yapi.token.{module} must be a string"));
+                        };
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            config.yapi_tokens.insert(module.clone(), value.to_owned());
+                        }
+                    }
+                }
+                Yaml::List(_) => {
+                    return Err("yapi.token must be a string or a mapping".into());
+                }
+            }
         }
     }
     if let Some(defaults) = root.get("defaults").and_then(Yaml::as_map)
@@ -1298,5 +1443,69 @@ examples:
         let userinfo =
             parse_yaml("yapi:\n  server: https://user:token@evil.example\n").unwrap_err();
         assert!(userinfo.contains("user info"), "{userinfo}");
+    }
+
+    #[test]
+    fn parses_easyyapi_four_space_yapi_tokens_and_resolves_without_guessing() {
+        let cfg = parse_yaml(
+            r#"
+yapi:
+    server: https://yapi.shushangyun.com
+    token:
+        micro-services.aftersales-service.main: tok-aftersales
+        micro-services.order-service.main: tok-order
+        exact-service: tok-exact
+        main-service.main: tok-main
+        legacy.plain-service: tok-plain
+        proj-a.dup-service.main: tok-dup-a
+        proj-b.dup-service.main: tok-dup-b
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.yapi_server, "https://yapi.shushangyun.com");
+        assert!(cfg.yapi_server_set);
+        assert!(cfg.yapi_token.is_empty());
+        assert_eq!(
+            cfg.resolve_yapi_token("aftersales-service"),
+            Some("tok-aftersales")
+        );
+        assert_eq!(cfg.resolve_yapi_token("order-service"), Some("tok-order"));
+        assert_eq!(cfg.resolve_yapi_token("exact-service"), Some("tok-exact"));
+        assert_eq!(cfg.resolve_yapi_token("main-service"), Some("tok-main"));
+        assert_eq!(cfg.resolve_yapi_token("plain-service"), Some("tok-plain"));
+        // Ambiguous suffix match must not guess.
+        assert_eq!(cfg.resolve_yapi_token("dup-service"), None);
+        assert_eq!(cfg.resolve_yapi_token("unknown-service"), None);
+
+        // Scalar yapi.token and default/* fallbacks.
+        let scalar =
+            parse_yaml("yapi:\n    server: https://yapi.example.com\n    token: scalar-tok\n")
+                .unwrap();
+        assert_eq!(scalar.yapi_token, "scalar-tok");
+        assert_eq!(scalar.resolve_yapi_token("any-service"), Some("scalar-tok"));
+
+        let fallback = parse_yaml("yapi:\n  token:\n    default: fallback-tok\n").unwrap();
+        assert_eq!(
+            fallback.resolve_yapi_token("unmatched"),
+            Some("fallback-tok")
+        );
+
+        let wildcard = parse_yaml("yapi:\n  token:\n    \"*\": star-tok\n").unwrap();
+        assert_eq!(wildcard.resolve_yapi_token("unmatched"), Some("star-tok"));
+
+        // Non-string map entry errors cleanly without echoing secrets.
+        let bad =
+            parse_yaml("yapi:\n  token:\n    mod-a:\n      nested: secret-val\n").unwrap_err();
+        assert!(bad.contains("yapi.token.mod-a must be a string"), "{bad}");
+        assert!(!bad.contains("secret-val"), "{bad}");
+
+        // Debug output must redact plaintext tokens.
+        let map_debug = format!("{cfg:?}");
+        assert!(map_debug.contains("[REDACTED]"), "{map_debug}");
+        assert!(!map_debug.contains("tok-aftersales"), "{map_debug}");
+        assert!(!map_debug.contains("tok-order"), "{map_debug}");
+        let scalar_debug = format!("{scalar:?}");
+        assert!(scalar_debug.contains("[REDACTED]"), "{scalar_debug}");
+        assert!(!scalar_debug.contains("scalar-tok"), "{scalar_debug}");
     }
 }

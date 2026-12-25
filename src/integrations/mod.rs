@@ -86,18 +86,37 @@ pub fn upload_yapi_with(
     merge: &str,
     secret_name: &str,
 ) -> Result<String, Error> {
+    upload_yapi_with_token(api, server, merge, secret_name, None)
+}
+
+pub fn upload_yapi_with_token(
+    api: &ApiFile,
+    server: &str,
+    merge: &str,
+    secret_name: &str,
+    preset_token: Option<&str>,
+) -> Result<String, Error> {
     if server.is_empty() {
         return Err("Set yapi.server in .easy-api.yaml or the yapiServer setting.".into());
     }
     crate::config::check_http_base("yapi.server", server.trim())?;
-    require_secret(secret_name)?;
-    let Some(token) = host::input("YApi project token", None)? else {
-        return Ok(String::new());
+    let token = match preset_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        Some(token) => token.to_owned(),
+        None => {
+            require_secret(secret_name)?;
+            let Some(token) = host::input("YApi project token", None)? else {
+                return Ok(String::new());
+            };
+            if token.is_empty() {
+                return Err("YApi project token is empty.".into());
+            }
+            host::secret_set(secret_name, &token)?;
+            token
+        }
     };
-    if token.is_empty() {
-        return Err("YApi project token is empty.".into());
-    }
-    host::secret_set(secret_name, &token)?;
     let merge = yapi_merge_value(merge);
     let document = crate::export::openapi_json(api);
     let form = form_encode(&[

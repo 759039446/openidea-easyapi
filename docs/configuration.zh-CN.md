@@ -47,3 +47,5 @@ TypeScript 里，JSON 数字默认仍是 `number`，并提示超过 2^53 的精�
 `server`、`contextPath` 和控制器路径拼接时不会重复斜杠，也不会重复 context-path。路径参数保持 `{id}`，不猜测实参。
 
 `placeholders`（别名 `properties`）用于替换映射路径中的 `${name}` / `${name:default}` 占位符。`constants` 用于在源码常量与已导入的内置第三方常量均未命中时提供路径常量兜底映射（`Owner.FIELD` 或全限定名匹配限定常量引用，裸字段名 `FIELD` 仅匹配未限定常量引用）。
+
+项目根目录不存在 `.easy-api.yaml` 时，插件也会自动读取 JetBrains EasyYapi 的 `.easy.api.yml`（或 `.easy.api.yaml`）；两者并存时 `.easy-api.yaml` 优先，仅在缺失时用 `.easy.api.yml` 补齐 `yapi.server` 与 `yapi.token`（支持单个字符串或按模块名映射，如 `micro-services.aftersales-service.main`）。令牌仅随 YApi 表单发送，不会写入日志、通知或返回值。

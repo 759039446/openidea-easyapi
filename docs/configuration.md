@@ -138,3 +138,5 @@ yapi:
 `placeholders` (alias `properties`) substitutes Spring `${name}` and `${name:default}` in mapping paths. Unknown keys without a default stay in the path and produce a warning.
 
 `constants` supplies fallback values for path constants (keyed by `Owner.FIELD`, fully qualified `pkg.Owner.FIELD`, or bare `FIELD` for unqualified constant references) when neither project source nor imported built-in constants define them.
+
+EasyApi also reads JetBrains EasyYapi's `.easy.api.yml` (or `.easy.api.yaml`) when `.easy-api.yaml` is absent, or to fill missing `yapi.server` / `yapi.token` entries while keeping `.easy-api.yaml` higher priority. `yapi.token` accepts either a single token string or a module-to-token mapping (e.g. `micro-services.aftersales-service.main`); tokens are sent only in the YApi import form body and are never echoed in logs or notifications.
