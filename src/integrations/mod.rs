@@ -16,6 +16,12 @@ use crate::model::{ApiFile, Operation, ParamIn, Schema, SchemaBody};
 
 const APIFOX_VERSION: &str = "2024-03-28";
 const MAX_INLINE_DEPTH: usize = 16;
+const UPLOAD_TIMEOUT_MS: u32 = 30_000;
+
+fn with_timeout(mut request: HttpRequest) -> HttpRequest {
+    request.timeout_ms = Some(UPLOAD_TIMEOUT_MS);
+    request
+}
 
 pub fn upload_apifox(api: &ApiFile, project_id: &str, overwrite: &str) -> Result<String, Error> {
     upload_apifox_with(api, project_id, overwrite, "apifox-token")
@@ -43,6 +49,8 @@ pub fn upload_apifox_with(
         }
         host::secret_set(secret_name, &token)?;
     }
+    let task = host::begin_task("Uploading to Apifox", true);
+    task.report(0, Some(1), Some("Uploading OpenAPI document..."));
     let document = crate::export::openapi_json(api);
     let behavior = apifox_behavior(overwrite);
     let body = serde_json::json!({
@@ -52,17 +60,20 @@ pub fn upload_apifox_with(
             "schemaOverwriteBehavior": behavior,
         }
     });
-    let request = HttpRequest::post(
-        &format!("https://api.apifox.com/v1/projects/{project_id}/import-openapi"),
-        body.to_string(),
-    )
-    .header("Content-Type", "application/json")
-    .header("X-Apifox-Api-Version", APIFOX_VERSION)
-    .header(
-        "Authorization",
-        &format!("Bearer {{{{secret:{secret_name}}}}}"),
+    let request = with_timeout(
+        HttpRequest::post(
+            &format!("https://api.apifox.com/v1/projects/{project_id}/import-openapi"),
+            body.to_string(),
+        )
+        .header("Content-Type", "application/json")
+        .header("X-Apifox-Api-Version", APIFOX_VERSION)
+        .header(
+            "Authorization",
+            &format!("Bearer {{{{secret:{secret_name}}}}}"),
+        ),
     );
     let response = fetch_once(&request, behavior != "KEEP_EXISTING", None)?;
+    task.report(1, Some(1), Some("Done"));
     let mut message = interpret_upload("Apifox", response.status, &response.text())?;
     if behavior == "KEEP_EXISTING" {
         message.push_str(" Apifox KEEP_EXISTING leaves existing endpoints in place. The response does not list which endpoints were skipped.");
@@ -121,11 +132,13 @@ pub fn upload_yapi_with_token(
             token
         }
     };
+    let task = host::begin_task("Uploading to YApi", true);
+    task.report(0, None, Some("Connecting to YApi..."));
     let merge = yapi_merge_value(merge);
     let base = server.trim().trim_end_matches('/');
-    match probe_yapi_project(base, &token)? {
-        YapiProbe::Native(project) => upload_yapi_native(api, base, &token, merge, project),
-        YapiProbe::FallbackImportData => upload_yapi_import_data(api, base, &token, merge),
+    match probe_yapi_project(base, &token, &task)? {
+        YapiProbe::Native(project) => upload_yapi_native(api, base, &token, merge, project, &task),
+        YapiProbe::FallbackImportData => upload_yapi_import_data(api, base, &token, merge, &task),
     }
 }
 
@@ -141,10 +154,11 @@ enum YapiProbe {
     FallbackImportData,
 }
 
-fn probe_yapi_project(base: &str, token: &str) -> Result<YapiProbe, Error> {
+fn probe_yapi_project(base: &str, token: &str, task: &host::Task) -> Result<YapiProbe, Error> {
     let encoded_token = encode(token);
     let url = format!("{base}/api/project/get?token={encoded_token}");
-    let response = fetch_once(&HttpRequest::get(&url), true, Some(token))?;
+    task.report(0, None, Some("Checking YApi project..."));
+    let response = fetch_once(&with_timeout(HttpRequest::get(&url)), true, Some(token))?;
     if matches!(response.status, 404 | 405) {
         return Ok(YapiProbe::FallbackImportData);
     }
@@ -216,17 +230,31 @@ fn load_yapi_cats(
     project_id: i64,
     token: &str,
     cats: &mut BTreeMap<String, i64>,
+    task: &host::Task,
 ) -> Result<(), Error> {
+    if !cats.is_empty() {
+        return Ok(());
+    }
     let encoded_token = encode(token);
     let menu_url =
         format!("{base}/api/interface/getCatMenu?project_id={project_id}&token={encoded_token}");
-    let response = fetch_once(&HttpRequest::get(&menu_url), true, Some(token))?;
+    task.report(0, None, Some("Loading YApi categories..."));
+    let response = fetch_once(
+        &with_timeout(HttpRequest::get(&menu_url)),
+        true,
+        Some(token),
+    )?;
     if try_parse_yapi_cat_list(&response, cats) {
         return Ok(());
     }
     let list_url =
         format!("{base}/api/interface/list_menu?project_id={project_id}&token={encoded_token}");
-    let fallback = fetch_once(&HttpRequest::get(&list_url), true, Some(token))?;
+    task.report(0, None, Some("Loading YApi category menu..."));
+    let fallback = fetch_once(
+        &with_timeout(HttpRequest::get(&list_url)),
+        true,
+        Some(token),
+    )?;
     let _ = try_parse_yapi_cat_list(&fallback, cats);
     Ok(())
 }
@@ -250,16 +278,25 @@ fn try_parse_yapi_cat_list(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_yapi_cat(
     base: &str,
     project_id: i64,
     token: &str,
     cat_name: &str,
     cats: &mut BTreeMap<String, i64>,
+    task: &host::Task,
+    done: u32,
+    total: u32,
 ) -> Result<i64, Error> {
     if let Some(&id) = cats.get(cat_name) {
         return Ok(id);
     }
+    task.report(
+        done,
+        Some(total),
+        Some(&format!("Creating category {cat_name}...")),
+    );
     let body = json!({
         "token": token,
         "project_id": project_id,
@@ -268,7 +305,9 @@ fn ensure_yapi_cat(
     });
     let url = format!("{base}/api/interface/add_cat");
     let response = fetch_once(
-        &HttpRequest::post(&url, body.to_string()).header("Content-Type", "application/json"),
+        &with_timeout(
+            HttpRequest::post(&url, body.to_string()).header("Content-Type", "application/json"),
+        ),
         false,
         Some(token),
     )?;
@@ -302,8 +341,16 @@ fn upload_yapi_native(
     token: &str,
     merge: &str,
     mut project: YapiProject,
+    task: &host::Task,
 ) -> Result<String, Error> {
-    load_yapi_cats(base, project.id, token, &mut project.cats)?;
+    load_yapi_cats(base, project.id, token, &mut project.cats, task)?;
+    let total: u32 = api
+        .operations
+        .iter()
+        .map(|operation| crate::export::blocks(operation).len() as u32)
+        .sum();
+    let mut done: u32 = 0;
+    let mut cancelled = false;
     let mut created = 0usize;
     let mut saved = 0usize;
     let mut updated = 0usize;
@@ -311,14 +358,36 @@ fn upload_yapi_native(
     let mut used_cats: Vec<String> = Vec::new();
     let mut endpoints: Vec<String> = Vec::new();
 
-    for operation in &api.operations {
+    'outer: for operation in &api.operations {
+        if task.is_cancelled() {
+            cancelled = true;
+            break;
+        }
         let cat_name = yapi_category_name(operation);
-        let cat_id = ensure_yapi_cat(base, project.id, token, &cat_name, &mut project.cats)?;
+        let cat_id = ensure_yapi_cat(
+            base,
+            project.id,
+            token,
+            &cat_name,
+            &mut project.cats,
+            task,
+            done,
+            total,
+        )?;
         if !used_cats.iter().any(|existing| existing == &cat_name) {
             used_cats.push(cat_name.clone());
         }
         for (verb, orig_path) in crate::export::blocks(operation) {
+            if task.is_cancelled() {
+                cancelled = true;
+                break 'outer;
+            }
             let yapi_path = yapi_interface_path(&orig_path, &project.basepath);
+            task.report(
+                done,
+                Some(total),
+                Some(&format!("Uploading {} {yapi_path}", verb.as_str())),
+            );
             let mut payload = build_yapi_payload(
                 api,
                 operation,
@@ -337,8 +406,10 @@ fn upload_yapi_native(
                 (format!("{base}/api/interface/save"), true)
             };
             let response = fetch_once(
-                &HttpRequest::post(&endpoint_url, payload.to_string())
-                    .header("Content-Type", "application/json"),
+                &with_timeout(
+                    HttpRequest::post(&endpoint_url, payload.to_string())
+                        .header("Content-Type", "application/json"),
+                ),
                 retry,
                 Some(token),
             )?;
@@ -385,8 +456,14 @@ fn upload_yapi_native(
                 }
             }
             endpoints.push(format!("{} {yapi_path}", verb.as_str()));
+            done += 1;
         }
     }
+    task.report(
+        done,
+        Some(total),
+        Some(if cancelled { "Cancelled" } else { "Done" }),
+    );
 
     let mut counts = Vec::new();
     if created > 0 {
@@ -425,8 +502,9 @@ fn upload_yapi_native(
     } else {
         String::new()
     };
+    let cancel_note = if cancelled { " (cancelled)" } else { "" };
     Ok(format!(
-        "Uploaded to YApi{project_label}: {}{cats_label}{preview}",
+        "Uploaded to YApi{project_label}: {}{cats_label}{preview}{cancel_note}",
         counts.join(", ")
     ))
 }
@@ -828,7 +906,9 @@ fn upload_yapi_import_data(
     base: &str,
     token: &str,
     merge: &str,
+    task: &host::Task,
 ) -> Result<String, Error> {
+    task.report(0, Some(1), Some("Importing OpenAPI document to YApi..."));
     let document = crate::export::openapi_json(api);
     let form = form_encode(&[
         ("type", "swagger"),
@@ -838,10 +918,14 @@ fn upload_yapi_import_data(
     ]);
     let url = format!("{base}/api/open/import_data");
     let response = fetch_once(
-        &HttpRequest::post(&url, form).header("Content-Type", "application/x-www-form-urlencoded"),
+        &with_timeout(
+            HttpRequest::post(&url, form)
+                .header("Content-Type", "application/x-www-form-urlencoded"),
+        ),
         merge != "normal",
         Some(token),
     )?;
+    task.report(1, Some(1), Some("Done"));
     let response_text = response.text();
     let mut message = interpret_upload(
         "YApi",
@@ -1626,5 +1710,73 @@ class PingController {
         }
         let json_str = super::inline_json_schema_string(&deep, &api);
         assert!(json_str.contains("Max schema depth"), "{json_str}");
+    }
+
+    #[test]
+    fn yapi_skips_get_cat_menu_when_project_get_includes_cats_and_sets_timeouts() {
+        let source = r#"
+import org.springframework.web.bind.annotation.*;
+@RestController
+class PingController {
+    @GetMapping("/ping")
+    void ping() {}
+}
+"#;
+        let api = analyze(
+            "/PingController.java",
+            source,
+            None,
+            &Config::default(),
+            &mut empty_load,
+        )
+        .unwrap();
+
+        let host = MockHost::install().with_capabilities(&["storage", "net:localhost"]);
+        host.on_fetch(|request| {
+            assert_eq!(request.timeout_ms, Some(30_000), "{request:?}");
+            if request.url.contains("/api/project/get") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::json!({
+                        "errcode": 0,
+                        "data": {
+                            "_id": 9,
+                            "name": "FastProj",
+                            "basepath": "",
+                            "cat": [{ "_id": 44, "name": "PingController" }]
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                });
+            }
+            if request.url.contains("/api/interface/save") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: r#"{"errcode":0,"data":{"_id":1001}}"#.as_bytes().to_vec(),
+                });
+            }
+            panic!(
+                "unexpected extra request (should skip getCatMenu/add_cat): {}",
+                request.url
+            );
+        });
+
+        let msg = upload_yapi_with_token(
+            &api,
+            "http://localhost:3000",
+            "good",
+            "yapi-token",
+            Some("tok-fast"),
+        )
+        .unwrap();
+        assert!(msg.contains("FastProj"), "{msg}");
+        assert!(msg.contains("1 saved"), "{msg}");
+        let sent = host.requests();
+        assert_eq!(sent.len(), 2, "expected only project/get + interface/save");
+        assert!(sent[0].url.contains("/api/project/get"));
+        assert!(sent[1].url.contains("/api/interface/save"));
     }
 }
