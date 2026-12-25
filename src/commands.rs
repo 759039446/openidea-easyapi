@@ -541,6 +541,14 @@ fn upload(ctx: &Invocation, apifox: bool) -> Result<Option<String>, Error> {
             if apifox { Some("apifox") } else { Some("yapi") },
         );
     }
+    if api.operations.is_empty() {
+        let detail = if !api.warnings.is_empty() {
+            api.warnings.join("\n")
+        } else {
+            "no Spring MVC endpoint was selected to upload".into()
+        };
+        return Err(detail.into());
+    }
     api.operations = choose(&api.operations, true)?;
     if api.operations.is_empty() {
         return Ok(None);
@@ -2057,8 +2065,12 @@ yapi:
             );
         }
         let sent = host.requests();
-        assert_eq!(sent.len(), 1);
-        let body = String::from_utf8(sent[0].body.clone().unwrap()).unwrap();
+        let imports: Vec<_> = sent
+            .iter()
+            .filter(|req| req.url.contains("/api/open/import_data"))
+            .collect();
+        assert_eq!(imports.len(), 1);
+        let body = String::from_utf8(imports[0].body.clone().unwrap()).unwrap();
         assert!(body.contains("token=secret-aftersales-tok"), "{body}");
         assert!(body.contains("%2Faftersales%2Flist"), "{body}");
 
@@ -2099,9 +2111,13 @@ yapi:
             assert!(!note.body.contains("secret-order-tok"), "{}", note.body);
         }
         let sent = host.requests();
-        assert_eq!(sent.len(), 2, "expected 2 module batches");
-        let first_body = String::from_utf8(sent[0].body.clone().unwrap()).unwrap();
-        let second_body = String::from_utf8(sent[1].body.clone().unwrap()).unwrap();
+        let imports: Vec<_> = sent
+            .iter()
+            .filter(|req| req.url.contains("/api/open/import_data"))
+            .collect();
+        assert_eq!(imports.len(), 2, "expected 2 module batches");
+        let first_body = String::from_utf8(imports[0].body.clone().unwrap()).unwrap();
+        let second_body = String::from_utf8(imports[1].body.clone().unwrap()).unwrap();
         assert!(
             first_body.contains("token=secret-aftersales-tok"),
             "{first_body}"
@@ -2142,8 +2158,12 @@ yapi:
             .unwrap();
         assert!(!message.contains("manual-prompt-tok"), "{message}");
         let sent = host.requests();
-        assert_eq!(sent.len(), 1);
-        let body = String::from_utf8(sent[0].body.clone().unwrap()).unwrap();
+        let imports: Vec<_> = sent
+            .iter()
+            .filter(|req| req.url.contains("/api/open/import_data"))
+            .collect();
+        assert_eq!(imports.len(), 1);
+        let body = String::from_utf8(imports[0].body.clone().unwrap()).unwrap();
         assert!(body.contains("token=manual-prompt-tok"), "{body}");
 
         // 4. Partial cancel: first matched batch succeeds, second unmatched batch is cancelled;
@@ -2179,6 +2199,23 @@ yapi:
         assert!(message.contains("Uploaded to YApi (200)."), "{message}");
         assert!(message.contains("cancelled"), "{message}");
         assert!(!message.contains("secret-aftersales-tok"), "{message}");
+    }
+
+    #[test]
+    fn upload_on_dto_returns_error_instead_of_silent_none() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/.easy-api.yaml",
+            "yapi:\n  server: http://localhost:3000\n",
+        );
+        host.open_editor(
+            "/project/src/UserDTO.java",
+            "java",
+            "class UserDTO { private String name; }\n",
+            &[(0, 6, 0, 6)],
+        );
+        let err = run("upload-yapi", &host.invocation(), None).unwrap_err();
+        assert!(err.to_string().contains("no Spring MVC endpoint"), "{err}");
     }
 
     fn strip_caret(raw: &str, path: &std::path::Path) -> (String, u32, u32) {
