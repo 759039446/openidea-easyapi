@@ -199,6 +199,21 @@ pub(crate) fn annotation_declaration<'a>(
     source: &str,
 ) -> Option<Node<'a>> {
     fn walk<'a>(node: Node<'a>, simple: &str, source: &str) -> Option<Node<'a>> {
+        if matches!(
+            node.kind(),
+            "block"
+                | "constructor_body"
+                | "static_initializer"
+                | "method_declaration"
+                | "constructor_declaration"
+                | "compact_constructor_declaration"
+                | "field_declaration"
+                | "constant_declaration"
+                | "import_declaration"
+                | "package_declaration"
+        ) {
+            return None;
+        }
         if node.kind() == "annotation_type_declaration"
             && node
                 .child_by_field_name("name")
@@ -740,6 +755,19 @@ fn dotted_scoped(node: Node, source: &str) -> String {
 }
 
 fn collect_constants(node: Node, source: &str, stack: &mut Vec<String>, scope: &mut Scope) {
+    if matches!(
+        node.kind(),
+        "block"
+            | "constructor_body"
+            | "static_initializer"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
+            | "import_declaration"
+            | "package_declaration"
+    ) {
+        return;
+    }
     if TYPE_KINDS.contains(&node.kind()) {
         let Some(name) = node.child_by_field_name("name") else {
             return;

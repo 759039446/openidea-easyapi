@@ -580,6 +580,12 @@ fn is_ignored_preload_owner(name: &str) -> bool {
 }
 
 fn owners_in(node: Node, source: &str, into: &mut Vec<String>) {
+    if matches!(
+        node.kind(),
+        "block" | "constructor_body" | "static_initializer"
+    ) {
+        return;
+    }
     if node.kind() == "annotation" || node.kind() == "marker_annotation" {
         owner_names(node, source, into);
         return;
@@ -723,7 +729,11 @@ fn collect_types<'a>(
             stack.push(name);
             if let Some(body) = body_of(node) {
                 for (_, child) in children(body) {
-                    collect_types(world, file_root, child, source, scope, path, package, stack);
+                    if super::parse::TYPE_KINDS.contains(&child.kind())
+                        || child.kind() == "enum_body_declarations"
+                    {
+                        collect_types(world, file_root, child, source, scope, path, package, stack);
+                    }
                 }
             }
             stack.pop();
@@ -731,7 +741,11 @@ fn collect_types<'a>(
         return;
     }
     for (_, child) in children(node) {
-        collect_types(world, file_root, child, source, scope, path, package, stack);
+        if super::parse::TYPE_KINDS.contains(&child.kind())
+            || child.kind() == "enum_body_declarations"
+        {
+            collect_types(world, file_root, child, source, scope, path, package, stack);
+        }
     }
 }
 
@@ -4487,6 +4501,10 @@ impl<'a> EndpointScanner<'a> {
         source: &str,
         load: &mut dyn FnMut(&str) -> Vec<(String, String)>,
     ) -> Vec<ScannedEndpoint> {
+        // A file with no annotations and no inheritance cannot declare or inherit routes.
+        if !source.contains('@') && !source.contains("extends") && !source.contains("implements") {
+            return Vec::new();
+        }
         let Ok(tree) = self.parse(source) else {
             return Vec::new();
         };
@@ -4791,9 +4809,13 @@ impl<'a> EndpointScanner<'a> {
                 stack.push(name);
                 if let Some(body) = body_of(node) {
                     for (_, child) in children(body) {
-                        self.collect_light_types(
-                            file_root, child, source, scope, path, package, stack, out, load,
-                        );
+                        if super::parse::TYPE_KINDS.contains(&child.kind())
+                            || child.kind() == "enum_body_declarations"
+                        {
+                            self.collect_light_types(
+                                file_root, child, source, scope, path, package, stack, out, load,
+                            );
+                        }
                     }
                 }
                 stack.pop();
@@ -4801,9 +4823,13 @@ impl<'a> EndpointScanner<'a> {
             return;
         }
         for (_, child) in children(node) {
-            self.collect_light_types(
-                file_root, child, source, scope, path, package, stack, out, load,
-            );
+            if super::parse::TYPE_KINDS.contains(&child.kind())
+                || child.kind() == "enum_body_declarations"
+            {
+                self.collect_light_types(
+                    file_root, child, source, scope, path, package, stack, out, load,
+                );
+            }
         }
     }
 

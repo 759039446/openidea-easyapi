@@ -32,9 +32,12 @@ impl Plugin for EasyApi {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let mut latest: Option<(String, u32, u32)> = None;
         for event in events {
             match event {
-                Event::EditorFocused(Some(path)) => refresh_file(ctx, path, 0, 0),
+                Event::EditorFocused(Some(path)) => {
+                    latest = Some((path.clone(), 0, 0));
+                }
                 Event::Other { kind, data } if kind == "caret-moved" => {
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
                         let path = value
@@ -47,11 +50,14 @@ impl Plugin for EasyApi {
                             .unwrap_or(0) as u32;
                         let column =
                             value.get("col").and_then(|item| item.as_u64()).unwrap_or(0) as u32;
-                        refresh_file(ctx, path, line, column);
+                        latest = Some((path.to_owned(), line, column));
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some((path, line, column)) = latest {
+            refresh_file(ctx, &path, line, column);
         }
     }
 

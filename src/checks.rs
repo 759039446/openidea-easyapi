@@ -1801,3 +1801,102 @@ class DocController {
         "{loads:?}"
     );
 }
+
+#[test]
+fn method_bodies_are_pruned_and_plain_files_are_fast_skipped() {
+    // Plain Java class with no '@', 'extends', or 'implements' is fast-skipped.
+    let plain = r#"
+package com.example;
+public class PlainHelper {
+    public static final String VALUE = OtherConst.NEVER_LOADED;
+    public String run() { return VALUE; }
+}
+"#;
+    let mut loads = Vec::new();
+    let config = Config::default();
+    let mut scanner = crate::java::EndpointScanner::new(&config);
+    let skipped = scanner.scan_file("/PlainHelper.java", plain, &mut |name| {
+        loads.push(name.to_owned());
+        Vec::new()
+    });
+    assert!(skipped.is_empty());
+    assert!(
+        loads.is_empty(),
+        "plain file must not trigger loads: {loads:?}"
+    );
+
+    // Annotations & field accesses inside method bodies / static blocks must NOT
+    // trigger owners_in loads or interfere with class-level constants.
+    let controller = r#"
+package com.example;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(PREFIX)
+public class PrunedController {
+    private static final String PREFIX = "/pruned";
+    static {
+        @SuppressWarnings(BodyOnlyConst.IGNORED)
+        String x = BodyOnlyConst.IGNORED;
+    }
+    @GetMapping("/ok")
+    public void ok() {
+        @SuppressWarnings(InsideMethodConst.IGNORED)
+        final String PREFIX = "/wrong-shadow";
+        String y = InsideMethodConst.IGNORED;
+    }
+    @RestController
+    public static class NestedController {
+        @PostMapping("/nested")
+        public void nested() {}
+    }
+}
+"#;
+    let mut loads = Vec::new();
+    let scanned = scanner.scan_file("/PrunedController.java", controller, &mut |name| {
+        loads.push(name.to_owned());
+        Vec::new()
+    });
+    assert!(
+        scanned
+            .iter()
+            .any(|ep| ep.id == "PrunedController.ok" && ep.paths == vec!["/pruned/ok"]),
+        "{scanned:#?}"
+    );
+    assert!(
+        scanned
+            .iter()
+            .any(|ep| ep.id == "NestedController.nested" && ep.paths == vec!["/nested"]),
+        "{scanned:#?}"
+    );
+    assert!(
+        !loads
+            .iter()
+            .any(|name| name == "BodyOnlyConst" || name == "InsideMethodConst"),
+        "body-only constants must not be loaded: {loads:?}"
+    );
+}
+
+#[test]
+fn batch_endpoints_and_parse_selection_run_under_background_tasks() {
+    let host = openidea_plugin::mock::MockHost::install();
+    let mut paths = Vec::new();
+    for i in 0..20 {
+        let path = format!("/project/src/main/java/com/example/Item{i}Controller.java");
+        let src = format!(
+            "package com.example;\nimport org.springframework.web.bind.annotation.*;\n@RestController\npublic class Item{i}Controller {{\n    @GetMapping(\"/items/{i}\")\n    public String get() {{ return \"ok\"; }}\n}}\n"
+        );
+        host.add_file(&path, &src);
+        paths.push(path);
+    }
+    let listed = crate::commands::endpoints(&host.invocation()).unwrap();
+    assert_eq!(listed.len(), 20);
+
+    let refs: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    host.select_paths(&refs);
+    let copied = crate::commands::run("copy-api-url", &host.invocation(), None)
+        .unwrap()
+        .unwrap();
+    for i in 0..5 {
+        assert!(copied.contains(&format!("GET /items/{i}")), "{copied}");
+    }
+}

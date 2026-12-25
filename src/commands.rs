@@ -126,9 +126,18 @@ pub fn endpoints(ctx: &Invocation) -> Result<Vec<Endpoint>, Error> {
     paths.dedup();
     paths.truncate(500);
     let mut listed = Vec::new();
+    let total = paths.len() as u32;
+    let task = host::begin_task("Scanning endpoints", true);
+    task.report(0, Some(total), None);
     let mut scanner = EndpointScanner::new(&config);
     let mut load = |name: &str| load_types(ctx, name);
-    for path in paths {
+    for (index, path) in paths.into_iter().enumerate() {
+        if task.is_cancelled() {
+            break;
+        }
+        if index > 0 && index % 8 == 0 {
+            task.report(index as u32, Some(total), None);
+        }
         let Ok(text) = project.read_file(&path) else {
             continue;
         };
@@ -165,6 +174,7 @@ pub fn endpoints(ctx: &Invocation) -> Result<Vec<Endpoint>, Error> {
             }
         }
     }
+    task.report(total, Some(total), None);
     Ok(listed)
 }
 
@@ -582,15 +592,30 @@ fn parse_selection(ctx: &Invocation) -> Result<ApiFile, Error> {
     if sources.is_empty() {
         return Err("open a Java file or select Java files in the project".into());
     }
+    let task = host::begin_task("Analyzing APIs", true);
+    let total = sources.len() as u32;
+    task.report(0, Some(total), None);
     let mut combined: Option<ApiFile> = None;
     let mut errors = Vec::new();
     let mut type_cache: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for source in &sources {
+    let mut loads_since_report: u32 = 0;
+    for (index, source) in sources.iter().enumerate() {
+        if task.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        task.report(index as u32, Some(total), None);
         let mut load = |name: &str| {
-            type_cache
-                .entry(name.to_owned())
-                .or_insert_with(|| load_types(ctx, name))
-                .clone()
+            if let Some(cached) = type_cache.get(name) {
+                return cached.clone();
+            }
+            loads_since_report += 1;
+            if loads_since_report >= 4 {
+                loads_since_report = 0;
+                task.report(index as u32, Some(total), None);
+            }
+            let files = load_types(ctx, name);
+            type_cache.insert(name.to_owned(), files.clone());
+            files
         };
         match analyze(&source.path, &source.text, source.caret, &config, &mut load) {
             Ok(mut api) => {
@@ -602,6 +627,7 @@ fn parse_selection(ctx: &Invocation) -> Result<ApiFile, Error> {
             Err(error) => errors.push(error),
         }
     }
+    task.report(total, Some(total), None);
     match combined {
         Some(mut api) if !api.operations.is_empty() || api.focus_schema.is_some() => {
             for error in errors {
