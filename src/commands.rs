@@ -1340,6 +1340,7 @@ fn upload_grouped(
                 );
                 if !directory.is_empty() {
                     operation.tags = vec![directory];
+                    operation.explicit_tags = true;
                 }
             }
         }

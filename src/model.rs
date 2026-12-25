@@ -93,6 +93,12 @@ pub struct Operation {
     pub summary: String,
     pub description: String,
     pub tags: Vec<String>,
+    /// Class-level category title (`@menu` / `@module` / `@api.group` or first line of class Javadoc).
+    pub class_summary: String,
+    /// Full cleaned class Javadoc description.
+    pub class_description: String,
+    /// True when `tags` came from explicit config/annotation/Javadoc rather than falling back to `class_name`.
+    pub explicit_tags: bool,
     pub parameters: Vec<Parameter>,
     pub body: Option<Schema>,
     /// `@RequestBody(required = false)` and `Optional` bodies are not required.

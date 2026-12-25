@@ -284,6 +284,7 @@ fn ensure_yapi_cat(
     project_id: i64,
     token: &str,
     cat_name: &str,
+    cat_desc: &str,
     cats: &mut BTreeMap<String, i64>,
     task: &host::Task,
     done: u32,
@@ -301,7 +302,7 @@ fn ensure_yapi_cat(
         "token": token,
         "project_id": project_id,
         "name": cat_name,
-        "desc": "",
+        "desc": cat_desc,
     });
     let url = format!("{base}/api/interface/add_cat");
     let response = fetch_once(
@@ -364,11 +365,17 @@ fn upload_yapi_native(
             break;
         }
         let cat_name = yapi_category_name(operation);
+        let cat_desc = if !operation.class_description.trim().is_empty() {
+            operation.class_description.trim()
+        } else {
+            cat_name.as_str()
+        };
         let cat_id = ensure_yapi_cat(
             base,
             project.id,
             token,
             &cat_name,
+            cat_desc,
             &mut project.cats,
             task,
             done,
@@ -437,6 +444,14 @@ fn upload_yapi_native(
                     .and_then(Value::as_i64)
                 {
                     remember_yapi_interface_link(base, project.id, id, verb.as_str(), &orig_path);
+                } else {
+                    remember_yapi_category_link(
+                        base,
+                        project.id,
+                        cat_id,
+                        verb.as_str(),
+                        &orig_path,
+                    );
                 }
             } else if let Some(items) = value.get("data").and_then(Value::as_array)
                 && !items.is_empty()
@@ -444,6 +459,14 @@ fn upload_yapi_native(
                 updated += 1;
                 if let Some(id) = items[0].get("_id").and_then(Value::as_i64) {
                     remember_yapi_interface_link(base, project.id, id, verb.as_str(), &orig_path);
+                } else {
+                    remember_yapi_category_link(
+                        base,
+                        project.id,
+                        cat_id,
+                        verb.as_str(),
+                        &orig_path,
+                    );
                 }
             } else {
                 saved += 1;
@@ -453,6 +476,14 @@ fn upload_yapi_native(
                     .and_then(Value::as_i64)
                 {
                     remember_yapi_interface_link(base, project.id, id, verb.as_str(), &orig_path);
+                } else {
+                    remember_yapi_category_link(
+                        base,
+                        project.id,
+                        cat_id,
+                        verb.as_str(),
+                        &orig_path,
+                    );
                 }
             }
             endpoints.push(format!("{} {yapi_path}", verb.as_str()));
@@ -520,14 +551,30 @@ fn remember_yapi_interface_link(
     let _ = host::storage::set(&format!("easyapi.link:{verb} {orig_path}"), &url);
 }
 
+fn remember_yapi_category_link(
+    base: &str,
+    project_id: i64,
+    cat_id: i64,
+    verb: &str,
+    orig_path: &str,
+) {
+    let url = format!("{base}/project/{project_id}/interface/api/cat_{cat_id}");
+    let _ = host::storage::set(&format!("easyapi.link:{verb} {orig_path}"), &url);
+}
+
 fn yapi_category_name(operation: &Operation) -> String {
-    if let Some(tag) = operation
-        .tags
-        .first()
-        .map(|tag| tag.trim())
-        .filter(|tag| !tag.is_empty())
+    if operation.explicit_tags
+        && let Some(tag) = operation
+            .tags
+            .first()
+            .map(|tag| tag.trim())
+            .filter(|tag| !tag.is_empty())
     {
         return tag.to_owned();
+    }
+    let class_summary = operation.class_summary.trim();
+    if !class_summary.is_empty() {
+        return class_summary.to_owned();
     }
     let class_name = operation.class_name.trim();
     if !class_name.is_empty() {
@@ -578,8 +625,13 @@ fn build_yapi_payload(
         path
     };
     let status = match operation.status.trim().to_ascii_lowercase().as_str() {
-        "done" | "released" | "completed" => "done",
-        _ => "undone",
+        "undone" | "draft" | "todo" | "wip" | "developing" | "未完成" | "开发中" => "undone",
+        _ => "done",
+    };
+    let yapi_tags: &[String] = if operation.explicit_tags {
+        &operation.tags
+    } else {
+        &[]
     };
 
     let mut req_params = Vec::new();
@@ -665,7 +717,7 @@ fn build_yapi_payload(
         "desc": operation.description,
         "markdown": operation.description,
         "status": status,
-        "tag": operation.tags,
+        "tag": yapi_tags,
         "switch_notice": false,
         "req_params": req_params,
         "req_query": req_query,
@@ -1778,5 +1830,186 @@ class PingController {
         assert_eq!(sent.len(), 2, "expected only project/get + interface/save");
         assert!(sent[0].url.contains("/api/project/get"));
         assert!(sent[1].url.contains("/api/interface/save"));
+    }
+
+    #[test]
+    fn yapi_matches_easyyapi_category_status_tags_javadoc_void_and_cat_link() {
+        let controller = r#"
+package com.example.api;
+import org.springframework.web.bind.annotation.*;
+
+/**
+ * 平台后台-开放应用与接口授权管理控制器
+ * <p>安全边界：
+ * 1. 所有接口必须走 {@link BaseController#getPlatformUser()}
+ * 2. 仅允许 {@code ADMIN} 与 {@literal List<String>} 访问
+ * </p>
+ */
+@RestController
+@RequestMapping("/api/platform/open-app")
+public class OpenAppPlatformController {
+    /**
+     * 查看数据库会员应用明文密钥（仅平台管理员）
+     * <p>显式写入 {@code open_app_audit_log} 审计日志，参考 {@link AuditService 审计服务}</p>
+     */
+    @PostMapping("/secret")
+    public WrapperResp<Void> revealSecret() { return null; }
+
+    /**
+     * 草稿接口
+     * @api.status 未完成
+     */
+    @GetMapping("/draft")
+    public WrapperResp<Void> draft() { return null; }
+}
+
+/**
+ * 价格策略控制器说明
+ * @menu 品类价格策略管理
+ */
+@RestController
+@RequestMapping("/api/price")
+public class PricePolicyController {
+    @GetMapping("/list")
+    public String list() { return "ok"; }
+}
+
+class WrapperResp<T> {
+    private Integer code;
+    private T data;
+}
+"#;
+        let api = analyze(
+            "/repo/api-service/src/main/java/com/example/api/OpenAppPlatformController.java",
+            controller,
+            None,
+            &Config::default(),
+            &mut empty_load,
+        )
+        .unwrap();
+
+        // WrapperResp<Void> must NOT emit unresolved type `Void` warnings.
+        assert!(
+            !api.warnings
+                .iter()
+                .any(|warning| warning.contains("unresolved type `Void`")),
+            "{:?}",
+            api.warnings
+        );
+
+        let host = MockHost::install().with_capabilities(&["storage", "net:localhost"]);
+        let next_cat_id = std::cell::Cell::new(500i64);
+        host.on_fetch(move |request| {
+            let url = request.url.as_str();
+            if url.contains("/api/project/get") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::json!({
+                        "errcode": 0,
+                        "data": { "_id": 77, "name": "开放平台", "basepath": "", "cat": [] }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                });
+            }
+            if url.contains("/api/interface/getCatMenu") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: r#"{"errcode":0,"data":[]}"#.as_bytes().to_vec(),
+                });
+            }
+            if url.contains("/api/interface/add_cat") {
+                let id = next_cat_id.get();
+                next_cat_id.set(id + 1);
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::json!({ "errcode": 0, "data": { "_id": id } })
+                        .to_string()
+                        .into_bytes(),
+                });
+            }
+            if url.contains("/api/interface/save") {
+                // YApi returns empty array for newly created interface.
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: r#"{"errcode":0,"data":[]}"#.as_bytes().to_vec(),
+                });
+            }
+            panic!("unexpected request: {}", request.url);
+        });
+
+        let msg = upload_yapi_with_token(
+            &api,
+            "http://localhost:3000",
+            "good",
+            "yapi-token",
+            Some("tok-openapp"),
+        )
+        .unwrap();
+        assert!(msg.contains("3 saved"), "{msg}");
+        assert!(
+            msg.contains("平台后台-开放应用与接口授权管理控制器"),
+            "{msg}"
+        );
+        assert!(msg.contains("品类价格策略管理"), "{msg}");
+
+        let sent = host.requests();
+        let add_cats: Vec<serde_json::Value> = sent
+            .iter()
+            .filter(|req| req.url.contains("/api/interface/add_cat"))
+            .map(|req| serde_json::from_slice(req.body.as_deref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(add_cats.len(), 2, "{add_cats:#?}");
+        // First category comes from class Javadoc first line, desc cleaned of {@code}/{@link}/<p>.
+        assert_eq!(add_cats[0]["name"], "平台后台-开放应用与接口授权管理控制器");
+        let cat_desc = add_cats[0]["desc"].as_str().unwrap();
+        assert!(
+            cat_desc.contains("BaseController#getPlatformUser()"),
+            "{cat_desc}"
+        );
+        assert!(cat_desc.contains("`ADMIN`"), "{cat_desc}");
+        assert!(cat_desc.contains("List<String>"), "{cat_desc}");
+        assert!(!cat_desc.contains("{@code"), "{cat_desc}");
+        assert!(!cat_desc.contains("{@link"), "{cat_desc}");
+        assert!(!cat_desc.contains("<p>"), "{cat_desc}");
+        // Second category prefers @menu over class Javadoc first line.
+        assert_eq!(add_cats[1]["name"], "品类价格策略管理");
+
+        let saves: Vec<serde_json::Value> = sent
+            .iter()
+            .filter(|req| req.url.contains("/api/interface/save"))
+            .map(|req| serde_json::from_slice(req.body.as_deref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(saves.len(), 3);
+
+        // Method 1: title split at <p>, desc cleaned, default status = "done", tag = [].
+        assert_eq!(
+            saves[0]["title"],
+            "查看数据库会员应用明文密钥（仅平台管理员）"
+        );
+        let desc = saves[0]["desc"].as_str().unwrap();
+        assert!(desc.contains("`open_app_audit_log`"), "{desc}");
+        assert!(desc.contains("审计服务"), "{desc}");
+        assert!(!desc.contains("{@code"), "{desc}");
+        assert!(!desc.contains("{@link"), "{desc}");
+        assert!(!desc.contains("<p>"), "{desc}");
+        assert_eq!(saves[0]["status"], "done");
+        assert_eq!(saves[0]["tag"], serde_json::json!([]));
+
+        // Method 2: @api.status 未完成 -> "undone".
+        assert_eq!(saves[1]["status"], "undone");
+        assert_eq!(saves[1]["tag"], serde_json::json!([]));
+
+        // Fallback category link saved when /api/interface/save returns data: [].
+        assert_eq!(
+            openidea_plugin::host::storage::get("easyapi.link:POST /api/platform/open-app/secret")
+                .unwrap()
+                .as_deref(),
+            Some("http://localhost:3000/project/77/interface/api/cat_500")
+        );
     }
 }

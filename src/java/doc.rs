@@ -388,6 +388,7 @@ struct JType {
     meta_aliases: BTreeMap<String, String>,
     /// `@RestController` (or `@ResponseBody` on the type) means JSON/body responses.
     rest: bool,
+    class_summary: String,
     description: String,
     ignored_properties: Vec<String>,
     tag: String,
@@ -805,6 +806,20 @@ fn extract_type<'a>(
         .into_iter()
         .map(|annotation| annotation_name(annotation, source))
         .collect();
+    let class_docs = parse_javadoc(&raw_doc(node, source));
+    let class_summary = if !class_docs.menu.is_empty() {
+        class_docs.menu.clone()
+    } else if !class_docs.api_group.is_empty() {
+        class_docs.api_group.clone()
+    } else {
+        class_docs
+            .summary
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .to_owned()
+    };
     let mut ty = JType {
         path: path.to_owned(),
         package: package.to_owned(),
@@ -838,7 +853,8 @@ fn extract_type<'a>(
             (annotation_name(annotation, source) == "CrossOrigin")
                 .then(|| cors_of(&annotation, source))
         }),
-        description: doc_text(node, source),
+        class_summary,
+        description: class_docs.prose,
         ignored_properties: ignored_properties(node, source),
         tag: tag_of(node, source),
         interfaces: implemented(node, source),
@@ -1458,6 +1474,7 @@ fn placeholder(path: &str, name: &str, _error: &str) -> JType {
         meta_aliases: BTreeMap::new(),
         rest: false,
         cors: None,
+        class_summary: String::new(),
         description: String::new(),
         ignored_properties: Vec::new(),
         tag: String::new(),
@@ -1711,6 +1728,7 @@ fn operation_of(
     if !world.config.group.is_empty() && !tags.contains(&world.config.group) {
         tags.push(world.config.group.clone());
     }
+    let explicit_tags = !tags.is_empty();
     if tags.is_empty() {
         tags.push(ty.name.clone());
     }
@@ -1766,6 +1784,9 @@ fn operation_of(
         },
         description,
         tags,
+        class_summary: ty.class_summary.clone(),
+        class_description: ty.description.clone(),
+        explicit_tags,
         parameters,
         body,
         body_content,
@@ -2780,6 +2801,7 @@ fn builtin_schema(
         "LocalTime" => Some(string_schema(Some("time"))),
         "UUID" => Some(string_schema(Some("uuid"))),
         "URI" | "URL" => Some(string_schema(Some("uri"))),
+        "Void" => Some(Schema::inline(SchemaBody::Object { fields: Vec::new() })),
         _ => None,
     };
     if scalar.is_some() {
@@ -3247,6 +3269,7 @@ struct JavaDoc {
     deprecated: Option<String>,
     api_name: String,
     api_group: String,
+    menu: String,
     api_ignore: bool,
     api_example: String,
     api_required: Option<bool>,
@@ -3334,6 +3357,12 @@ fn parse_javadoc(raw: &str) -> JavaDoc {
             "deprecated" => docs.deprecated = Some(value),
             "api.name" => docs.api_name = value,
             "api.group" => docs.api_group = value,
+            "menu" => docs.menu = value,
+            "module" => {
+                if docs.menu.is_empty() {
+                    docs.menu = value;
+                }
+            }
             "api.ignore" => docs.api_ignore = true,
             "api.example" => docs.api_example = value,
             "api.required" => {
@@ -3381,13 +3410,127 @@ fn split_summary(text: &str) -> (String, String) {
     (summary, body)
 }
 
+fn strip_inline_javadoc_tags(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'@'
+            && let Some((replacement, next)) = parse_inline_javadoc_tag(text, i)
+        {
+            out.push_str(&replacement);
+            i = next;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_inline_javadoc_tag(text: &str, start: usize) -> Option<(String, usize)> {
+    let rest = &text[start + 2..];
+    let tag_end = rest
+        .find(|ch: char| ch.is_whitespace() || ch == '}')
+        .unwrap_or(rest.len());
+    let tag = &rest[..tag_end];
+    if !matches!(tag, "code" | "link" | "linkplain" | "literal") {
+        return None;
+    }
+    let body_start = start + 2 + tag_end;
+    let mut depth = 1usize;
+    let mut end = None;
+    for (offset, ch) in text[body_start..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(body_start + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = end?;
+    let content = text[body_start..close].trim();
+    let escaped = content.replace('<', "&lt;").replace('>', "&gt;");
+    let rendered = match tag {
+        "code" => {
+            if escaped.is_empty() {
+                String::new()
+            } else {
+                format!("`{escaped}`")
+            }
+        }
+        "literal" => escaped,
+        "link" | "linkplain" => javadoc_link_text(&escaped),
+        _ => return None,
+    };
+    Some((rendered, close + 1))
+}
+
+fn javadoc_link_text(content: &str) -> String {
+    let content = content.trim();
+    if content.is_empty() {
+        return String::new();
+    }
+    // Split optional label at the first whitespace outside parentheses.
+    let mut paren_depth = 0usize;
+    for (idx, ch) in content.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            c if c.is_whitespace() && paren_depth == 0 => {
+                let label = content[idx..].trim();
+                if !label.is_empty() {
+                    return label.to_owned();
+                }
+                return content[..idx].trim().to_owned();
+            }
+            _ => {}
+        }
+    }
+    content.to_owned()
+}
+
+fn normalize_paragraphs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank_run = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            if !out.is_empty() {
+                blank_run += 1;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            if blank_run > 0 {
+                out.push_str("\n\n");
+            } else {
+                out.push('\n');
+            }
+        }
+        blank_run = 0;
+        out.push_str(trimmed);
+    }
+    out
+}
+
 fn html_to_text(text: &str) -> String {
-    let text = text
+    let text = strip_inline_javadoc_tags(text)
         .replace("<br>", "\n")
         .replace("<br/>", "\n")
         .replace("<br />", "\n")
-        .replace("<p>", "\n")
-        .replace("</p>", "\n")
+        .replace("<p>", "\n\n")
+        .replace("<p/>", "\n\n")
+        .replace("<p />", "\n\n")
+        .replace("</p>", "\n\n")
         .replace("<li>", "\n- ")
         .replace("</li>", "")
         .replace("<code>", "`")
@@ -3405,42 +3548,12 @@ fn html_to_text(text: &str) -> String {
             out.push(ch);
         }
     }
-    out.replace("&lt;", "<")
+    let unescaped = out
+        .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .trim()
-        .to_owned()
-}
-
-fn doc_text(node: Node, source: &str) -> String {
-    let mut current = node.prev_sibling();
-    while let Some(sib) = current {
-        if sib.kind() == "block_comment" {
-            let text = node_text(sib, source);
-            if text.starts_with("/**") {
-                return clean_doc(text);
-            }
-        }
-        if sib.is_named() && sib.kind() != "line_comment" && sib.kind() != "block_comment" {
-            break;
-        }
-        current = sib.prev_sibling();
-    }
-    String::new()
-}
-
-fn clean_doc(raw: &str) -> String {
-    let body = raw.trim().trim_start_matches("/**").trim_end_matches("*/");
-    let mut lines = Vec::new();
-    for line in body.lines() {
-        let line = line.trim().trim_start_matches('*').trim();
-        if line.starts_with('@') {
-            continue;
-        }
-        lines.push(line);
-    }
-    lines.join("\n").trim().to_owned()
+        .replace("&quot;", "\"");
+    normalize_paragraphs(&unescaped)
 }
 
 fn has_modifier(node: Node, keyword: &str) -> bool {

@@ -597,6 +597,9 @@ mod tests {
             summary: "Create".into(),
             description: String::new(),
             tags: vec!["UserController".into()],
+            class_summary: String::new(),
+            class_description: String::new(),
+            explicit_tags: false,
             parameters: vec![
                 Parameter {
                     name: "id".into(),
