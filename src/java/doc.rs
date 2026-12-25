@@ -2331,6 +2331,13 @@ fn drop_query_params_shadowed_by_path(parameters: &mut Vec<Parameter>) {
     });
 }
 
+struct QueryTarget<'a> {
+    ty: &'a Ty,
+    prefix: &'a str,
+    depth: usize,
+    meta: Option<&'a QueryField>,
+}
+
 fn expand_query(
     world: &mut World,
     built: &mut Built,
@@ -2340,12 +2347,33 @@ fn expand_query(
     seen: &mut BTreeSet<String>,
     parameters: &mut Vec<Parameter>,
 ) {
-    if depth > 4 {
-        built
-            .warnings
-            .push(format!("stopped expanding `{prefix}` after 4 levels"));
-        return;
-    }
+    expand_query_target(
+        world,
+        built,
+        QueryTarget {
+            ty,
+            prefix,
+            depth,
+            meta: None,
+        },
+        seen,
+        parameters,
+    );
+}
+
+fn expand_query_target(
+    world: &mut World,
+    built: &mut Built,
+    target: QueryTarget<'_>,
+    seen: &mut BTreeSet<String>,
+    parameters: &mut Vec<Parameter>,
+) {
+    let QueryTarget {
+        ty,
+        prefix,
+        depth,
+        meta,
+    } = target;
     let Ty::Named { name, args, array } = ty else {
         return;
     };
@@ -2357,21 +2385,31 @@ fn expand_query(
             prefix.to_owned()
         };
         if is_simple(world, &item) || matches!(item.simple(), "?" | "Object") {
+            let mut schema = schema_for(
+                world,
+                built,
+                ty,
+                &BTreeMap::new(),
+                Side::Both,
+                &mut Vec::new(),
+            );
+            if let Some(meta) = meta {
+                attach_constraints(&mut schema, &meta.constraints, None);
+            }
             parameters.push(Parameter {
                 name: qualified,
                 location: ParamIn::Query,
-                required: false,
-                description: String::new(),
-                schema: schema_for(
-                    world,
-                    built,
-                    ty,
-                    &BTreeMap::new(),
-                    Side::Both,
-                    &mut Vec::new(),
-                ),
+                required: meta.is_some_and(|m| m.required),
+                description: meta.and_then(|m| m.description.clone()).unwrap_or_default(),
+                schema,
                 style: None,
             });
+            return;
+        }
+        if depth > 4 {
+            built
+                .warnings
+                .push(format!("stopped expanding `{prefix}` after 4 levels"));
             return;
         }
         warn(
@@ -2380,18 +2418,32 @@ fn expand_query(
                 "expanded `{qualified}[0]` because a collection of objects has no single query value"
             ),
         );
-        expand_query(
+        expand_query_target(
             world,
             built,
-            &item,
-            &format!("{qualified}[0]"),
-            depth + 1,
+            QueryTarget {
+                ty: &item,
+                prefix: &format!("{qualified}[0]"),
+                depth: depth + 1,
+                meta: None,
+            },
             seen,
             parameters,
         );
         return;
     }
     if *array || is_simple_name(name) {
+        let mut schema = schema_for(
+            world,
+            built,
+            ty,
+            &BTreeMap::new(),
+            Side::Both,
+            &mut Vec::new(),
+        );
+        if let Some(meta) = meta {
+            attach_constraints(&mut schema, &meta.constraints, None);
+        }
         parameters.push(Parameter {
             name: if prefix.is_empty() {
                 name.clone()
@@ -2399,18 +2451,17 @@ fn expand_query(
                 prefix.to_owned()
             },
             location: ParamIn::Query,
-            required: false,
-            description: String::new(),
-            schema: schema_for(
-                world,
-                built,
-                ty,
-                &BTreeMap::new(),
-                Side::Both,
-                &mut Vec::new(),
-            ),
+            required: meta.is_some_and(|m| m.required),
+            description: meta.and_then(|m| m.description.clone()).unwrap_or_default(),
+            schema,
             style: None,
         });
+        return;
+    }
+    if depth > 4 {
+        built
+            .warnings
+            .push(format!("stopped expanding `{prefix}` after 4 levels"));
         return;
     }
     ensure(world, name);
@@ -2436,19 +2487,11 @@ fn expand_query(
         ));
         return;
     }
-    let fields: Vec<(String, Ty, bool)> = world.types[index]
-        .fields
-        .iter()
-        .filter(|field| {
-            !field.skip
-                && !world.config.ignores_field(&field.name)
-                && !world.types[index]
-                    .ignored_properties
-                    .iter()
-                    .any(|name| name == &field.name)
-        })
-        .map(|field| (field.name.clone(), field.ty.clone(), field.required))
-        .collect();
+    let mut bindings = BTreeMap::new();
+    for (param, arg) in world.types[index].params.iter().zip(args.iter()) {
+        bindings.insert(param.clone(), arg.clone());
+    }
+    let fields = query_fields_of(world, built, index, &bindings, &mut BTreeSet::new());
     if fields.is_empty() && world.types[index].enum_constants.is_empty() {
         parameters.push(Parameter {
             name: if prefix.is_empty() {
@@ -2465,35 +2508,40 @@ fn expand_query(
         seen.remove(&world.types[index].name);
         return;
     }
-    for (field, field_ty, required) in fields {
+    for field in fields {
         let qualified = if prefix.is_empty() {
-            field
+            field.name.clone()
         } else {
-            format!("{prefix}.{field}")
+            format!("{prefix}.{}", field.name)
         };
-        if is_simple(world, &field_ty) {
+        if is_simple(world, &field.ty) {
+            let mut schema = schema_for(
+                world,
+                built,
+                &field.ty,
+                &BTreeMap::new(),
+                Side::Both,
+                &mut Vec::new(),
+            );
+            attach_constraints(&mut schema, &field.constraints, None);
             parameters.push(Parameter {
                 name: qualified,
                 location: ParamIn::Query,
-                required,
-                description: String::new(),
-                schema: schema_for(
-                    world,
-                    built,
-                    &field_ty,
-                    &BTreeMap::new(),
-                    Side::Both,
-                    &mut Vec::new(),
-                ),
+                required: field.required,
+                description: field.description.unwrap_or_default(),
+                schema,
                 style: None,
             });
         } else {
-            expand_query(
+            expand_query_target(
                 world,
                 built,
-                &field_ty,
-                &qualified,
-                depth + 1,
+                QueryTarget {
+                    ty: &field.ty,
+                    prefix: &qualified,
+                    depth: depth + 1,
+                    meta: Some(&field),
+                },
                 seen,
                 parameters,
             );
@@ -2501,6 +2549,86 @@ fn expand_query(
     }
     let type_name = world.types[index].name.clone();
     seen.remove(&type_name);
+}
+
+struct QueryField {
+    name: String,
+    ty: Ty,
+    required: bool,
+    description: Option<String>,
+    constraints: Constraints,
+}
+
+fn query_fields_of(
+    world: &mut World,
+    built: &mut Built,
+    index: usize,
+    bindings: &BTreeMap<String, Ty>,
+    super_seen: &mut BTreeSet<String>,
+) -> Vec<QueryField> {
+    let type_name = world.types[index].name.clone();
+    if !super_seen.insert(type_name.clone()) {
+        return Vec::new();
+    }
+    let mut fields = Vec::new();
+    let superclass = world.types[index].superclass.clone();
+    let ignored = world.types[index].ignored_properties.clone();
+    if let Some(super_ty) = superclass {
+        let super_ty = substitute(&super_ty, bindings);
+        if let Ty::Named { name, args, .. } = super_ty
+            && !is_builtin(&name)
+        {
+            ensure(world, &name);
+            if let Some(super_index) = resolve_index(world, &name) {
+                let mut next = BTreeMap::new();
+                for (param, arg) in world.types[super_index].params.iter().zip(args.iter()) {
+                    next.insert(param.clone(), arg.clone());
+                }
+                fields.extend(query_fields_of(
+                    world,
+                    built,
+                    super_index,
+                    &next,
+                    super_seen,
+                ));
+            } else {
+                warn(
+                    built,
+                    format!("unresolved supertype `{name}`; its fields were left out"),
+                );
+            }
+        }
+    }
+    if !ignored.is_empty() {
+        fields.retain(|field| !ignored.iter().any(|name| name == &field.name));
+    }
+    let own: Vec<JField> = world.types[index].fields.clone();
+    for field in own {
+        if field.skip
+            || field.access == FieldAccess::Read
+            || world.config.ignores_field(&field.name)
+            || ignored.iter().any(|name| name == &field.name)
+        {
+            continue;
+        }
+        let item = QueryField {
+            name: field.name.clone(),
+            ty: substitute(&field.ty, bindings),
+            required: field.required,
+            description: field.description,
+            constraints: field.constraints,
+        };
+        if let Some(existing) = fields
+            .iter_mut()
+            .find(|existing| existing.name == item.name)
+        {
+            *existing = item;
+        } else {
+            fields.push(item);
+        }
+    }
+    super_seen.remove(&type_name);
+    fields
 }
 
 fn schema_for(
@@ -3717,6 +3845,10 @@ fn attach_constraints(schema: &mut Schema, constraints: &Constraints, descriptio
     if description.is_some() {
         inline.description = description;
     }
+    let format = constraints
+        .format
+        .clone()
+        .or_else(|| inline.constraints.format.clone());
     if matches!(inline.body, SchemaBody::Array(_)) {
         inline.constraints.min_items = constraints.min_length.or(constraints.min_items);
         inline.constraints.max_items = constraints.max_length.or(constraints.max_items);
@@ -3725,10 +3857,11 @@ fn attach_constraints(schema: &mut Schema, constraints: &Constraints, descriptio
         inline.constraints.exclusive_minimum = constraints.exclusive_minimum;
         inline.constraints.exclusive_maximum = constraints.exclusive_maximum;
         inline.constraints.pattern = constraints.pattern.clone();
-        inline.constraints.format = constraints.format.clone();
+        inline.constraints.format = format;
         return;
     }
     inline.constraints = constraints.clone();
+    inline.constraints.format = format;
 }
 
 fn fields_empty(schema: &Schema) -> bool {

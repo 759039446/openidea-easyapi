@@ -1900,3 +1900,355 @@ fn batch_endpoints_and_parse_selection_run_under_background_tasks() {
         assert!(copied.contains(&format!("GET /items/{i}")), "{copied}");
     }
 }
+
+#[test]
+fn query_object_inherits_superclass_fields_preserves_javadoc_and_skips_readonly() {
+    let page_data_req = r#"
+package com.example.common;
+public class PageDataReq {
+    /** 当前页码 */
+    private int current = 1;
+    /** 每页条数 */
+    @jakarta.validation.constraints.Max(100)
+    private int pageSize = 10;
+    /** 仅响应字段 */
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private String readOnlyMeta;
+}
+"#;
+    let base_query = r#"
+package com.example.common;
+public class BaseQuery<T> extends PageDataReq {
+    /** 泛型过滤键 */
+    private T filterKey;
+}
+"#;
+    let controller = r#"
+package com.example.api;
+import com.example.common.BaseQuery;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/api/open-app")
+public class OpenAppController {
+    @GetMapping("/page")
+    public String page(OpenAppPageReq req) { return "ok"; }
+
+    @GetMapping("/cycle")
+    public String cycle(CycleA req) { return "ok"; }
+}
+class OpenAppPageReq extends BaseQuery<String> {
+    /** 应用名称 */
+    @jakarta.validation.constraints.NotBlank
+    private String appName;
+    /** 启用状态 */
+    private Boolean enabled;
+}
+class CycleA extends CycleB {
+    /** A字段 */
+    private String a;
+}
+class CycleB extends CycleA {
+    /** B字段 */
+    private String b;
+}
+"#;
+    let api = analyze(
+        "/repo/api-service/src/main/java/com/example/api/OpenAppController.java",
+        controller,
+        None,
+        &Config::default(),
+        &mut |name| match name {
+            "PageDataReq" => vec![("/repo/common/PageDataReq.java".into(), page_data_req.into())],
+            "BaseQuery" => vec![("/repo/common/BaseQuery.java".into(), base_query.into())],
+            _ => Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let page_op = api
+        .operations
+        .iter()
+        .find(|op| op.method_name == "page")
+        .unwrap();
+    let param = |name: &str| {
+        page_op
+            .parameters
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing query param `{name}`: {:#?}", page_op.parameters))
+    };
+
+    // Superclass fields + descriptions + non-required default for primitive int.
+    let current = param("current");
+    assert_eq!(current.description, "当前页码");
+    assert!(!current.required);
+
+    let page_size = param("pageSize");
+    assert_eq!(page_size.description, "每页条数");
+    assert!(!page_size.required);
+    if let Schema::Inline(inline) = &page_size.schema {
+        assert_eq!(inline.constraints.maximum, Some(100.0));
+    } else {
+        panic!("expected inline schema for pageSize");
+    }
+
+    // Generic superclass field substituted to String with description.
+    let filter_key = param("filterKey");
+    assert_eq!(filter_key.description, "泛型过滤键");
+    assert!(matches!(
+        &filter_key.schema,
+        Schema::Inline(inline) if matches!(inline.body, SchemaBody::String)
+    ));
+
+    // Subclass fields with @NotBlank required and Javadoc description.
+    let app_name = param("appName");
+    assert_eq!(app_name.description, "应用名称");
+    assert!(app_name.required);
+
+    let enabled = param("enabled");
+    assert_eq!(enabled.description, "启用状态");
+    assert!(!enabled.required);
+
+    // READ_ONLY field must be excluded from query parameters.
+    assert!(
+        page_op.parameters.iter().all(|p| p.name != "readOnlyMeta"),
+        "{:?}",
+        page_op.parameters
+    );
+
+    // Cyclic inheritance terminates cleanly and keeps both fields.
+    let cycle_op = api
+        .operations
+        .iter()
+        .find(|op| op.method_name == "cycle")
+        .unwrap();
+    assert!(
+        cycle_op
+            .parameters
+            .iter()
+            .any(|p| p.name == "a" && p.description == "A字段")
+    );
+    assert!(
+        cycle_op
+            .parameters
+            .iter()
+            .any(|p| p.name == "b" && p.description == "B字段")
+    );
+
+    // End-to-end YApi upload verifies req_query carries inherited fields + Chinese descriptions.
+    let host =
+        openidea_plugin::mock::MockHost::install().with_capabilities(&["storage", "net:localhost"]);
+    host.on_fetch(|request| {
+        if request.url.contains("/api/project/get") {
+            return Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::json!({
+                    "errcode": 0,
+                    "data": {
+                        "_id": 21,
+                        "name": "OpenApp",
+                        "basepath": "",
+                        "cat": [{ "_id": 61, "name": "OpenAppController" }]
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            });
+        }
+        if request.url.contains("/api/interface/save") {
+            return Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: r#"{"errcode":0,"data":{"_id":801}}"#.as_bytes().to_vec(),
+            });
+        }
+        panic!("unexpected request: {}", request.url);
+    });
+    let mut single_api = api.clone();
+    single_api.operations = vec![page_op.clone()];
+    crate::integrations::upload_yapi_with_token(
+        &single_api,
+        "http://localhost:3000",
+        "good",
+        "yapi-token",
+        Some("tok-query"),
+    )
+    .unwrap();
+    let save_req = host
+        .requests()
+        .into_iter()
+        .find(|req| req.url.contains("/api/interface/save"))
+        .unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_slice(save_req.body.as_deref().unwrap()).unwrap();
+    let req_query = payload["req_query"].as_array().unwrap();
+    assert!(
+        req_query
+            .iter()
+            .any(|q| q["name"] == "current" && q["desc"] == "当前页码" && q["required"] == "0"),
+        "{req_query:#?}"
+    );
+    assert!(
+        req_query
+            .iter()
+            .any(|q| q["name"] == "pageSize" && q["desc"] == "每页条数" && q["required"] == "0"),
+        "{req_query:#?}"
+    );
+    assert!(
+        req_query
+            .iter()
+            .any(|q| q["name"] == "appName" && q["desc"] == "应用名称" && q["required"] == "1"),
+        "{req_query:#?}"
+    );
+    assert!(
+        req_query
+            .iter()
+            .any(|q| q["name"] == "filterKey" && q["desc"] == "泛型过滤键"),
+        "{req_query:#?}"
+    );
+}
+
+#[test]
+fn query_object_preserves_collection_meta_temporal_formats_override_and_ignore() {
+    let base_req = r#"
+package com.example.common;
+import java.time.LocalDate;
+public class BaseOrderReq {
+    /** 父类编码 */
+    @jakarta.validation.constraints.Max(50)
+    private Integer code;
+    /** 父类敏感字段 */
+    private String secretToken;
+    /** 开始日期 */
+    private LocalDate startDate;
+}
+"#;
+    let controller = r#"
+package com.example.api;
+import com.example.common.BaseOrderReq;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import jakarta.validation.constraints.*;
+import java.time.LocalDateTime;
+import java.util.List;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/orders")
+public class OrderQueryController {
+    @GetMapping("/search")
+    public String search(OrderSearchReq req) { return "ok"; }
+}
+
+@JsonIgnoreProperties({"secretToken"})
+class OrderSearchReq extends BaseOrderReq {
+    /** 子类编码 */
+    @NotBlank
+    @Size(min = 2, max = 16)
+    private String code;
+
+    /** 状态列表 */
+    @NotEmpty
+    @Size(min = 1, max = 10)
+    private List<Integer> statusList;
+
+    /** 更新时间 */
+    private LocalDateTime updatedAt;
+
+    /** 嵌套筛选 */
+    @NotNull
+    private NestedFilter filter;
+}
+
+class NestedFilter {
+    /** 标签列表 */
+    private List<String> tags;
+}
+"#;
+    let api = analyze(
+        "/repo/order-service/src/main/java/com/example/api/OrderQueryController.java",
+        controller,
+        None,
+        &Config::default(),
+        &mut |name| match name {
+            "BaseOrderReq" => vec![("/repo/common/BaseOrderReq.java".into(), base_req.into())],
+            _ => Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let search_op = api
+        .operations
+        .iter()
+        .find(|op| op.method_name == "search")
+        .unwrap();
+    let param = |name: &str| {
+        search_op
+            .parameters
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing query param `{name}`: {:#?}", search_op.parameters))
+    };
+
+    // 1. Simple collection field preserves description, required, and min/max items.
+    let status_list = param("statusList");
+    assert_eq!(status_list.description, "状态列表");
+    assert!(status_list.required);
+    let Schema::Inline(status_schema) = &status_list.schema else {
+        panic!("expected inline schema for statusList");
+    };
+    assert!(matches!(
+        &status_schema.body,
+        SchemaBody::Array(item) if matches!(item.as_ref(), Schema::Inline(inner) if matches!(inner.body, SchemaBody::Integer))
+    ));
+    assert_eq!(status_schema.constraints.min_items, Some(1));
+    assert_eq!(status_schema.constraints.max_items, Some(10));
+
+    // Nested object's simple collection keeps its own metadata rather than parent's @NotNull/description.
+    let nested_tags = param("filter.tags");
+    assert_eq!(nested_tags.description, "标签列表");
+    assert!(!nested_tags.required);
+
+    // 2. Date/time fields keep built-in formats and Javadoc descriptions.
+    let start_date = param("startDate");
+    assert_eq!(start_date.description, "开始日期");
+    let Schema::Inline(start_schema) = &start_date.schema else {
+        panic!("expected inline schema for startDate");
+    };
+    assert_eq!(start_schema.constraints.format.as_deref(), Some("date"));
+
+    let updated_at = param("updatedAt");
+    assert_eq!(updated_at.description, "更新时间");
+    let Schema::Inline(updated_schema) = &updated_at.schema else {
+        panic!("expected inline schema for updatedAt");
+    };
+    assert_eq!(
+        updated_schema.constraints.format.as_deref(),
+        Some("date-time")
+    );
+
+    // 3. Subclass field with same name overrides superclass field (deduplicated, keeps subclass type/doc/constraints).
+    let code_params: Vec<_> = search_op
+        .parameters
+        .iter()
+        .filter(|p| p.name == "code")
+        .collect();
+    assert_eq!(code_params.len(), 1, "{code_params:#?}");
+    let code = code_params[0];
+    assert_eq!(code.description, "子类编码");
+    assert!(code.required);
+    let Schema::Inline(code_schema) = &code.schema else {
+        panic!("expected inline schema for code");
+    };
+    assert!(matches!(code_schema.body, SchemaBody::String));
+    assert_eq!(code_schema.constraints.min_length, Some(2));
+    assert_eq!(code_schema.constraints.max_length, Some(16));
+    assert_eq!(code_schema.constraints.maximum, None);
+
+    // 4. Subclass @JsonIgnoreProperties suppresses inherited superclass field.
+    assert!(
+        search_op.parameters.iter().all(|p| p.name != "secretToken"),
+        "{:#?}",
+        search_op.parameters
+    );
+}
