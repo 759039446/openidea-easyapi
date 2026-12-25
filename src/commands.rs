@@ -722,23 +722,38 @@ fn merge(combined: Option<ApiFile>, extra: ApiFile) -> ApiFile {
 
 fn choose(operations: &[Operation], confirm_first: bool) -> Result<Vec<Operation>, Error> {
     let chosen = if operations.len() > 1 {
-        let items: Vec<PickItem> = operations
-            .iter()
-            .enumerate()
-            .map(|(index, operation)| {
-                PickItem::new(&index.to_string(), &operation.urls.join(", "))
-                    .description(&format!("{} ({})", operation.file, operation.id))
-            })
-            .collect();
+        let mut items = Vec::with_capacity(operations.len() + 1);
+        items.push(
+            PickItem::new(
+                "__all__",
+                &format!(
+                    "{} ({})",
+                    crate::i18n::text("Select all", "全选"),
+                    operations.len()
+                ),
+            )
+            .description(&crate::i18n::text(
+                "Include every listed API",
+                "选中此项即选择列表中的全部接口",
+            )),
+        );
+        items.extend(operations.iter().enumerate().map(|(index, operation)| {
+            PickItem::new(&index.to_string(), &operation.urls.join(", "))
+                .description(&format!("{} ({})", operation.file, operation.id))
+        }));
         let Some(keys) = host::pick_many("Select APIs", &items)? else {
             return Ok(Vec::new());
         };
-        operations
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| keys.iter().any(|key| key == &index.to_string()))
-            .map(|(_, operation)| operation.clone())
-            .collect()
+        if keys.iter().any(|key| key == "__all__") {
+            operations.to_vec()
+        } else {
+            operations
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| keys.iter().any(|key| key == &index.to_string()))
+                .map(|(_, operation)| operation.clone())
+                .collect()
+        }
     } else {
         operations.to_vec()
     };
@@ -2216,6 +2231,46 @@ yapi:
         );
         let err = run("upload-yapi", &host.invocation(), None).unwrap_err();
         assert!(err.to_string().contains("no Spring MVC endpoint"), "{err}");
+    }
+
+    #[test]
+    fn choose_select_all_returns_every_operation_and_index_selection_stays_intact() {
+        let source = r#"
+import org.springframework.web.bind.annotation.*;
+@RestController
+class MultiController {
+    @GetMapping("/a")
+    void a() {}
+    @PostMapping("/b")
+    void b() {}
+    @DeleteMapping("/c")
+    void c() {}
+}
+"#;
+        let api = analyze(
+            "/MultiController.java",
+            source,
+            None,
+            &Config::default(),
+            &mut |_| Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(api.operations.len(), 3);
+
+        // Selecting "__all__" returns all 3 operations.
+        let host = MockHost::install();
+        host.answer_next_prompt(Some(&["__all__"]));
+        let all = choose(&api.operations, false).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].method_name, "a");
+        assert_eq!(all[1].method_name, "b");
+        assert_eq!(all[2].method_name, "c");
+
+        // Selecting "0" still returns only the first operation.
+        host.answer_next_prompt(Some(&["0"]));
+        let first = choose(&api.operations, false).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].method_name, "a");
     }
 
     fn strip_caret(raw: &str, path: &std::path::Path) -> (String, u32, u32) {
